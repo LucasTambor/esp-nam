@@ -26,3 +26,10 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_ga
 void audio_task_set_input_gain_db(float db);
 void audio_task_set_bypass(int bypass);
 void audio_task_copy_stats(audio_task_stats *out);
+
+/* Stop submitting NAM jobs and wait until nam_task is outside DSP::process.
+ * The DAC keeps the input copy. Returns false if that wait exceeds 2 s. */
+bool audio_task_hold_nam(void);
+
+/* Publish a new model. Call only after a successful hold, or before audio_task_start. */
+void audio_task_release_nam(nam::DSP *dsp, float output_gain_db);

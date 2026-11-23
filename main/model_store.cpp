@@ -1,0 +1,282 @@
+#include "model_store.h"
+
+#include "audio_task.h"
+#include "board_audio.h"
+#include "bsp/m5stack_core_s3.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "get_dsp.h"
+#include "nam_amp.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <exception>
+#include <filesystem>
+#include <memory>
+
+static const char *TAG = "model_store";
+static constexpr const char *kNvsNamespace = "nam";
+static constexpr const char *kNvsKey = "model";
+static constexpr size_t kNameMax = 63;
+
+static std::unique_ptr<nam::DSP> s_live;
+static float s_gain_db = 0.0f;
+static char s_name[kNameMax + 1] = "none";
+static bool s_mounted = false;
+
+static void log_heap(const char *step)
+{
+    ESP_LOGI(TAG, "%s heap internal %u spiram %u", step,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+}
+
+static void log_model(void)
+{
+    if (s_live && s_live->HasLoudness()) {
+        ESP_LOGI(TAG, "model %s loudness %.2f dB. Output gain %.2f dB.", s_name, s_live->GetLoudness(), s_gain_db);
+    } else if (s_live) {
+        ESP_LOGI(TAG, "model %s has no loudness. Output gain %.2f dB.", s_name, s_gain_db);
+    } else {
+        ESP_LOGI(TAG, "no model. Bypass on.");
+    }
+}
+
+static bool nam_filename(const char *name)
+{
+    if (name == nullptr || name[0] == '\0' || name[0] == '.') {
+        return false;
+    }
+    const size_t length = strlen(name);
+    if (length < 5 || length > kNameMax) {
+        return false;
+    }
+    if (strchr(name, '/') != nullptr || strchr(name, '\\') != nullptr) {
+        return false;
+    }
+    const char *ext = name + length - 4;
+    return ext[0] == '.' && (ext[1] == 'n' || ext[1] == 'N') && (ext[2] == 'a' || ext[2] == 'A') &&
+           (ext[3] == 'm' || ext[3] == 'M');
+}
+
+static void remember(const char *name, float gain_db)
+{
+    s_gain_db = gain_db;
+    snprintf(s_name, sizeof(s_name), "%s", name);
+}
+
+static bool mount_card(void)
+{
+    if (s_mounted) {
+        return true;
+    }
+    const esp_err_t err = bsp_sdcard_mount();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_mounted = true;
+    ESP_LOGI(TAG, "SD mounted at %s.", BSP_SD_MOUNT_POINT);
+    return true;
+}
+
+static std::unique_ptr<nam::DSP> open_file(const char *name, float *gain_db)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, name);
+    log_heap("before read");
+    std::unique_ptr<nam::DSP> dsp = nam::get_dsp(std::filesystem::path(path));
+    if (!dsp) {
+        throw std::runtime_error("get_dsp returned empty");
+    }
+    dsp->Reset(48000.0, BOARD_AUDIO_BLOCK_FRAMES);
+    *gain_db = nam_amp_output_gain_db(*dsp);
+    log_heap("after read");
+    return dsp;
+}
+
+static bool nvs_read(char *out)
+{
+    nvs_handle_t handle;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    size_t length = kNameMax + 1;
+    const esp_err_t err = nvs_get_str(handle, kNvsKey, out, &length);
+    nvs_close(handle);
+    return err == ESP_OK;
+}
+
+static void nvs_write(const char *name)
+{
+    nvs_handle_t handle;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+        ESP_LOGW(TAG, "nvs open failed");
+        return;
+    }
+    if (nvs_set_str(handle, kNvsKey, name) != ESP_OK) {
+        ESP_LOGW(TAG, "nvs write failed");
+    } else {
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
+
+static void nvs_erase(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_erase_key(handle, kNvsKey);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+static void publish(std::unique_ptr<nam::DSP> next, float gain_db, const char *name)
+{
+    audio_task_release_nam(next.get(), gain_db);
+    s_live = std::move(next);
+    remember(name, gain_db);
+    log_model();
+}
+
+static void clear_model(void)
+{
+    if (!audio_task_hold_nam()) {
+        printf("model busy\n");
+        return;
+    }
+    s_live.reset();
+    audio_task_release_nam(nullptr, 0.0f);
+    remember("none", 0.0f);
+    nvs_erase();
+    audio_task_set_bypass(1);
+    log_model();
+}
+
+bool model_store_prepare(float *output_gain_db)
+{
+    char stored[kNameMax + 1] = "";
+    const bool has_stored = nvs_read(stored);
+
+    if (has_stored && mount_card()) {
+        char path[96];
+        snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, stored);
+        std::error_code exists_error;
+        if (std::filesystem::exists(std::filesystem::path(path), exists_error)) {
+            try {
+                float gain_db = 0.0f;
+                s_live = open_file(stored, &gain_db);
+                remember(stored, gain_db);
+                log_model();
+                *output_gain_db = s_gain_db;
+                return true;
+            } catch (const std::exception &err) {
+                ESP_LOGE(TAG, "%s rejected: %s", stored, err.what());
+                s_live.reset();
+            }
+        } else {
+            ESP_LOGW(TAG, "stored model %s not on card.", stored);
+        }
+    } else if (has_stored) {
+        ESP_LOGW(TAG, "stored model %s but SD absent.", stored);
+    }
+
+    remember("none", 0.0f);
+    *output_gain_db = 0.0f;
+    log_model();
+    return false;
+}
+
+nam::DSP *model_store_dsp(void)
+{
+    return s_live.get();
+}
+
+const char *model_store_name(void)
+{
+    return s_name;
+}
+
+int model_store_list(void)
+{
+    if (!mount_card()) {
+        printf("sd card absent\n");
+        return 1;
+    }
+    DIR *dir = opendir(BSP_SD_MOUNT_POINT);
+    if (dir == nullptr) {
+        printf("sd card unreadable\n");
+        return 1;
+    }
+    int count = 0;
+    while (struct dirent *entry = readdir(dir)) {
+        if (!nam_filename(entry->d_name)) {
+            continue;
+        }
+        printf("%s\n", entry->d_name);
+        count++;
+    }
+    closedir(dir);
+    if (count == 0) {
+        printf("no .nam files\n");
+    }
+    return 0;
+}
+
+int model_store_load(const char *name)
+{
+    if (name == nullptr) {
+        printf("model %s\n", s_name);
+        return 0;
+    }
+    if (strcmp(name, "none") == 0) {
+        clear_model();
+        printf("model none\n");
+        return 0;
+    }
+    if (!nam_filename(name)) {
+        printf("model <file.nam|none>\n");
+        return 1;
+    }
+    if (!mount_card()) {
+        printf("sd card absent\n");
+        return 1;
+    }
+    char path[96];
+    snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, name);
+    std::error_code exists_error;
+    if (!std::filesystem::exists(std::filesystem::path(path), exists_error)) {
+        printf("model absent: %s\n", name);
+        return 1;
+    }
+    if (!audio_task_hold_nam()) {
+        printf("model busy\n");
+        return 1;
+    }
+
+    /* The live model stays off the DAC while this parses. Free it first so the
+     * .nam DOM and the new Reset fit in PSRAM. */
+    s_live.reset();
+    try {
+        float gain_db = 0.0f;
+        std::unique_ptr<nam::DSP> next = open_file(name, &gain_db);
+        publish(std::move(next), gain_db, name);
+        nvs_write(name);
+        audio_task_set_bypass(0);
+        printf("model %s\n", s_name);
+        return 0;
+    } catch (const std::exception &err) {
+        printf("model rejected: %s\n", err.what());
+        audio_task_release_nam(nullptr, 0.0f);
+        remember("none", 0.0f);
+        nvs_erase();
+        audio_task_set_bypass(1);
+        log_model();
+        return 1;
+    }
+}

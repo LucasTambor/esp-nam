@@ -52,6 +52,9 @@ static uint32_t s_done_cycles = 0;
 static uint32_t s_done_ok = 0;
 static std::atomic<uint32_t> s_submit_seq{0};
 static std::atomic<uint32_t> s_done_seq{0};
+static std::atomic<uint32_t> s_hold{0};
+static std::atomic<uint32_t> s_inflight{0};
+static portMUX_TYPE s_dsp_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static float bits_to_float(uint32_t bits)
 {
@@ -134,14 +137,33 @@ static void nam_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         const uint32_t seq = s_submit_seq.load(std::memory_order_acquire);
         const float gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
+
+        nam::DSP *dsp = nullptr;
+        float output_gain = 0.0f;
+        bool run = false;
+        taskENTER_CRITICAL(&s_dsp_mux);
+        dsp = s_dsp;
+        output_gain = s_output_gain_lin;
+        run = s_hold.load(std::memory_order_acquire) == 0 && dsp != nullptr;
+        if (run) {
+            s_inflight.store(1, std::memory_order_relaxed);
+        }
+        taskEXIT_CRITICAL(&s_dsp_mux);
+        if (!run) {
+            s_done_cycles = 0;
+            s_done_ok = 0;
+            s_done_seq.store(seq, std::memory_order_release);
+            continue;
+        }
+
         uint32_t cycles = 0;
-        const int rc =
-            nam_amp_process(*s_dsp, s_job_in, s_job_out, kFrames, gain, s_output_gain_lin, false, &cycles);
+        const int rc = nam_amp_process(*dsp, s_job_in, s_job_out, kFrames, gain, output_gain, false, &cycles);
         if (rc != 0) {
             s_io_errors.fetch_add(1, std::memory_order_relaxed);
             s_done_cycles = 0;
             s_done_ok = 0;
             s_done_seq.store(seq, std::memory_order_release);
+            s_inflight.store(0, std::memory_order_release);
             continue;
         }
         /* A late block is ~25 ms. Delay one tick so IDLE1 can feed the watchdog. */
@@ -151,6 +173,7 @@ static void nam_task(void *arg)
         s_done_cycles = cycles;
         s_done_ok = 1;
         s_done_seq.store(seq, std::memory_order_release);
+        s_inflight.store(0, std::memory_order_release);
     }
 }
 
@@ -174,9 +197,12 @@ static void audio_task(void *arg)
         }
 
         const bool bypass = s_bypass.load(std::memory_order_relaxed) != 0;
+        const bool held = s_hold.load(std::memory_order_acquire) != 0;
+        const bool has_model = !held && s_dsp != nullptr;
         const uint32_t submit = s_submit_seq.load(std::memory_order_relaxed);
         const uint32_t done = s_done_seq.load(std::memory_order_acquire);
-        const bool nam_ready = !bypass && done == submit && submit != 0 && s_done_ok != 0 && s_done_cycles <= s_budget;
+        const bool nam_ready =
+            has_model && !bypass && done == submit && submit != 0 && s_done_ok != 0 && s_done_cycles <= s_budget;
         if (nam_ready) {
             memcpy(output, s_job_out, sizeof(output));
         } else {
@@ -189,7 +215,7 @@ static void audio_task(void *arg)
 
         s_blocks.fetch_add(1, std::memory_order_relaxed);
         s_output_nam.store(nam_ready ? 1u : 0u, std::memory_order_relaxed);
-        if (bypass) {
+        if (bypass || held || !has_model) {
             continue;
         }
         if (nam_ready) {
@@ -200,7 +226,7 @@ static void audio_task(void *arg)
         if (done == submit && s_done_ok != 0) {
             note_nam_cycles(&cycles_sum, s_done_cycles);
         }
-        if (done == submit) {
+        if (done == submit && s_dsp != nullptr) {
             memcpy(s_job_in, input, sizeof(input));
             s_submit_seq.store(submit + 1, std::memory_order_release);
             xTaskNotifyGive(s_nam_task);
@@ -226,4 +252,32 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_ga
     if (xTaskCreatePinnedToCore(audio_task, "audio_task", 12288, nullptr, kAudioPriority, nullptr, 1) != pdPASS) {
         ESP_LOGE(TAG, "audio_task create failed");
     }
+}
+
+bool audio_task_hold_nam(void)
+{
+    if (s_nam_task == nullptr) {
+        return true;
+    }
+    s_hold.store(1, std::memory_order_release);
+    const TickType_t start = xTaskGetTickCount();
+    while (s_inflight.load(std::memory_order_acquire) != 0) {
+        if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(2000)) {
+            s_hold.store(0, std::memory_order_release);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
+void audio_task_release_nam(nam::DSP *dsp, float output_gain_db)
+{
+    taskENTER_CRITICAL(&s_dsp_mux);
+    s_dsp = dsp;
+    s_output_gain_db = output_gain_db;
+    s_output_gain_lin = nam_amp_db_to_linear(output_gain_db);
+    s_done_ok = 0;
+    taskEXIT_CRITICAL(&s_dsp_mux);
+    s_hold.store(0, std::memory_order_release);
 }
