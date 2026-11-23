@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-23 — Live A2 starves the DAC and IDLE1
+
+- Symptom: Constant loud buzz in the headphones. Every 5 s the log shows `task_wdt` for IDLE1 on CPU 1. The backtrace is `audio_task` inside the WaveNet Eigen product.
+- Root cause: The M2 measurement put A2 at about 5,986,203 cycles per 64-frame block, about 25 ms at 240 MHz. The block period is 1.333 ms. The DMA holds 4 descriptors, 5.3 ms per direction. `audio_task` ran `nam_amp_process` between the codec read and the codec write, so the DAC ran out of samples and the task did not block. IDLE1 did not run. Register `0x10` is still National from the jack-map fix.
+- Fix: `audio_task` reads and writes every period. `nam_task` runs the model at a lower priority on the same core. The DAC receives the NAM block only when the cycle count is inside the budget. Otherwise that period copies the input. After an over-budget block, `nam_task` delays one tick so IDLE1 feeds the watchdog.
+- Files: `main/audio_task.cpp`, `main/audio_task.h`, `main/console.cpp`, `main/main.cpp`, `ARCHITECTURE.md`
+- Validation: pass. No `task_wdt` lines. Input is clear, and the loud buzz is gone. `io_errors 0`, `nam_played 0`, `output_nam 0`, `budget_cycles 320000`, `process_ms 26.33`. While `bypass` stayed 0, `missed` rose one for one with `blocks` (84291). `cpu1_busy_pct` settled at 81.
+
 ### 2026-11-23 — Watchdog idle hook splits the sample dump
 
 - Symptom: Both models print `frames 2048`, `blocks 32`, and cycle counts. `offline render done` and `passthrough running` follow. The console also prints `esp_task_wdt_reset(731): task not found` about every 10 ms, including in the middle of hex words.

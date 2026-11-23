@@ -56,24 +56,25 @@ The CoreS3 BSP Kconfig has no switch for LVGL, camera, LCD, touch, BMI270, or US
 | `nam_core` | submodule | `third_party/NeuralAmpModelerCore` | Upstream NeuralAmpModelerCore sources. Not an IDF component. | Live under `components/`. IDF script-parses every `components/*/CMakeLists.txt` before `EXCLUDE_COMPONENTS`, and upstream `project()` is not scriptable. |
 | `nam` | library | `components/nam` | Compiles the 16 `NAM/**/*.cpp` files. Public include path is `NAM/`. Defines `NAM_SAMPLE_FLOAT` and `NAM_ENABLE_A2_FAST`. | Embed a model, start a task, touch GPIO. |
 | `audio_module` | library | `components/audio_module` | M1. STM32 `0x33` mic enable and jack detect on the BSP I2C handle. | Write ES8388 registers. Run on the audio task. |
-| `nam_amp` | library | `components/nam_amp` | M2. Only caller of `nam::DSP::process`. PCM conversion, gain, normalize, bypass. | Start a task, touch GPIO, log. |
+| `nam_amp` | library | `components/nam_amp` | Only caller of `nam::DSP::process`. M2 renders a float buffer. M3 converts one int16 block, applies input gain, normalizes output, and can bypass. | Start a task, touch GPIO, log. |
 | `m5stack_core_s3` | registry | managed | M1. I2C bus only. | Display init. `bsp_audio_*`. |
 | `esp_codec_dev` | registry | managed | M1. ES8388 `0x10` and I2S data. | Be called inside `DSP::process`. |
 | `main` | application | `main/` | Boot, pin map, blob choice, tasks, console. | DSP math. `DSP::process`. |
 | `board_audio` | application | `main/board_audio` | M1. Config B I2S and `es8388_codec_new`. Returns `esp_codec_dev_handle_t`. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task` | M3. Core 1. `esp_codec_dev_read`, `nam_amp`, `esp_codec_dev_write`. | Implement chain math. |
+| `audio_task` | application | `main/audio_task` | M3. Core 1. `audio_task` reads and writes every I2S period. `nam_task` on the same core calls `nam_amp`. The DAC gets that NAM block only when its cycle count is inside the block budget. | Implement chain math. |
 | `console` | application | `main/console` | M3. Core 0. Writes gain and bypass atomics. | Block the audio task. |
 | `nam_to_blob.py` | host | `tools/nam_to_blob.py` | M2. `.nam` to flash blob. | Link into firmware. |
 
-M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds `wavenet_a1_standard.enb`, `A2.enb`, and `example_audio/input.wav`. The CPU clock for the cycle measurement is 240 MHz. The M2 image is 1377296 bytes.
+M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model blobs plus `example_audio/input.wav`. The CPU clock is 240 MHz. The M2 image is 1377296 bytes. The M3 image drops the wav embed and is 1064240 bytes. It still embeds both blobs and runs model A2.
 
 ## Interaction
 
-- Boot, M1 onward: `app_main` calls `bsp_i2c_init`, then `audio_module`, then `board_audio`, then `get_dsp` and `Reset` off the audio path, then starts `audio_task` and the console.
-- `nam_amp` is the only caller of `DSP::process`. `audio_task` calls `nam_amp` only.
+- Boot, M3: `app_main` loads model A2 and calls `Reset` before I2S starts, then `bsp_i2c_init`, `audio_module`, `board_audio`, `audio_task` on core 1, and the console on core 0. The console is the USB serial port.
+- `nam_amp` is the only caller of `DSP::process`. `nam_task` calls `nam_amp`. `audio_task` does the I2S read and write.
 - `esp_codec_dev` is the only caller of ES8388 registers. `audio_module` is the only caller of `0x33`. Both use `bsp_i2c_get_handle`.
 - I2S DMA buffers belong to the channel created by `board_audio`. `audio_task` owns the PCM block and the float workspace. `nam_core` objects own the Eigen state allocated in `Reset`.
 - The console never blocks the audio task. The audio task does not log on the hot path. The console drains counters.
+- `audio_task` priority is 19 and `nam_task` priority is 18, both pinned to core 1. The I2S task preempts the model. A finished NAM block reaches the DAC only when its cycle count is inside the 1.333 ms budget. Every other period copies the input to the output, so the codec keeps a continuous stream. After an over-budget block, `nam_task` delays one tick and IDLE1 runs.
 
 ## Diagrams
 
@@ -83,7 +84,8 @@ flowchart LR
     guitar[Guitar] --> codec[ES8388]
     codec <-->|"I2S Config B"| codecDev[esp_codec_dev]
     codecDev <-->|"64-frame PCM"| audioTask[audio_task]
-    audioTask -->|"block plus gain"| namAmp[nam_amp]
+    audioTask -->|"input when the model is idle"| namTask[nam_task]
+    namTask -->|"block plus gain"| namAmp[nam_amp]
     namAmp -->|"DSP::process"| namCore
     codec --> phones[Headphones]
     console[console] -.->|"atomics: gain bypass"| audioTask
@@ -104,10 +106,10 @@ sequenceDiagram
     participant Mod as audio_module
     participant NAM as nam_core
     participant Audio as audio_task
+    Main->>NAM: get_dsp blob then Reset
     Main->>Bsp: bsp_i2c_init
     Main->>Mod: mic open on 0x33
     Main->>Board: open ES8388 and Config B I2S
-    Main->>NAM: get_dsp blob then Reset
     Main->>Audio: spawn core 1
     Main->>Main: start console
 ```
@@ -116,16 +118,20 @@ sequenceDiagram
 sequenceDiagram
     participant Codec as esp_codec_dev
     participant Audio as audio_task
+    participant Worker as nam_task
     participant Amp as nam_amp
     participant NAM as nam_core
     Codec->>Audio: esp_codec_dev_read
-    Audio->>Amp: process block
-    Amp->>Amp: int to float plus input gain
+    alt previous NAM block finished inside budget
+        Audio->>Codec: write NAM block
+    else
+        Audio->>Codec: write the input block
+    end
+    Audio->>Worker: notify when the previous job is done
+    Worker->>Amp: process block
     Amp->>NAM: process 64 frames
     NAM-->>Amp: float out
-    Amp->>Amp: normalize plus float to int
-    Amp-->>Audio: PCM block
-    Audio->>Codec: esp_codec_dev_write
+    Amp-->>Worker: int16 block and cycle count
 ```
 
 ```mermaid
@@ -139,8 +145,8 @@ flowchart LR
 
 ## Real-time rules
 
-Inside the 64-frame audio path: no heap, no I2C, no logging. `Reset`, `get_dsp`, and codec setup run off that path. One block is 64 frames at 48 kHz, 1.333 ms.
+Inside the 64-frame audio path: no heap, no I2C, no logging. `Reset`, `get_dsp`, and codec setup run off that path. One block is 64 frames at 48 kHz, 1.333 ms. The I2S write runs every period. A NAM block past that budget stays off the DAC, and that period copies the input through.
 
 ## Data formats
 
-`.nam` JSON on the host becomes an ENB1 blob via `tools/nam_to_blob.py`. The blob is little-endian: magic `ENB1`, string lengths, sample rate, version, architecture, config JSON, metadata JSON, then float32 weights. Nested weight arrays in the config are `{"enam": [offset, count]}` into that table. Top-level weights occupy the front of the table and are not inside the config. `main` builds `nam::dspData` from the blob and calls `get_dsp`. `nam::DSP::Reset(48000, 64)` sizes the Eigen buffers. `nam_amp_render` calls `process`. At M2 that render runs in `app_main` on the first 2048 frames of the embedded `input.wav`, before the passthrough task starts. The host golden remains the full file. `tools/compare_dump.py` compares the device prefix.
+`.nam` JSON on the host becomes an ENB1 blob via `tools/nam_to_blob.py`. The blob is little-endian: magic `ENB1`, string lengths, sample rate, version, architecture, config JSON, metadata JSON, then float32 weights. Nested weight arrays in the config are `{"enam": [offset, count]}` into that table. Top-level weights occupy the front of the table and are not inside the config. `main` builds `nam::dspData` from the blob and calls `get_dsp`. `nam::DSP::Reset(48000, 64)` sizes the Eigen buffers. `nam_amp_render` calls `process`. The M2 check rendered the first 2048 frames of the embedded `input.wav` in `app_main` before the passthrough task. The host golden remains the full file. `tools/compare_dump.py` compares that prefix. M3 does not repeat the dump. The live block is `nam_amp_process`: left int16 sample in, both int16 samples out, input gain, and the plugin normalized output (0 dB, plus `-18 - loudness` when the model has loudness).
