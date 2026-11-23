@@ -22,7 +22,9 @@ Headless in the first milestones. No touch UI. No SD card model loading. No nois
 
 Audio Module Config B. The module is exclusive with the CoreS3 internal mic and speaker. Those pins collide on GPIO 0 and GPIO 14. Internal audio stays disabled.
 
-Module MCU registers used: `0x00` microphone enable, `0x20` headphone insert status. Source: M144 I2C protocol, address `0x33`.
+CoreS3 PSRAM is 8 MB quad. Source: M5Stack CoreS3 specification table. GPIO 35, 36, and 37 are the LCD bus, so they are not PSRAM data lines.
+
+Module MCU registers used: `0x00` TRS-jack mic enable, `0x10` headphone jack contact map, `0x11` headset mic, `0x20` headphone insert status. Source: M144 I2C protocol and M5Module-Audio, address `0x33`. The listening plug is stereo TRS. The jack is TRRS. Register `0x10` = 1 (national) puts ground on the ring that sleeve meets. Value 0 (CTIA, power-up) puts the mic on that ring. `0x11` is closed.
 
 ## Layering
 
@@ -37,7 +39,7 @@ A library takes pins, rates, and buffers as arguments. It does not embed a board
 ### Adopt
 
 - `espressif/m5stack_core_s3` 4.1.0. Requires IDF >= 5.4. Use `bsp_i2c_init` and `bsp_i2c_get_handle` only. `BSP_I2C_SCL` is GPIO 11. `BSP_I2C_SDA` is GPIO 12. Declared at M1. Not linked at M0.
-- `espressif/esp_codec_dev` 1.6.2. ES8388 playback and record. Control through `audio_codec_new_i2c_ctrl` on the BSP bus. Data through `audio_codec_new_i2s_data`, `esp_codec_dev_read`, and `esp_codec_dev_write`. Declared at M1.
+- `espressif/esp_codec_dev` 1.5.11, pulled by the BSP. `m5stack_core_s3` 4.1.0 requires `~1.5`, so `^1.6.2` does not solve. The driver stores an 8-bit address and shifts it: `ES8388_CODEC_DEFAULT_ADDR` `0x20` is 7-bit `0x10`. Control through `audio_codec_new_i2c_ctrl` on the BSP bus. Data through `audio_codec_new_i2s_data`, `esp_codec_dev_read`, and `esp_codec_dev_write`. `es8388_open` selects LIN1/RIN1 and 16-bit I2S. Slot width follows that open path.
 
 ### Reject
 
@@ -45,7 +47,7 @@ A library takes pins, rates, and buffers as arguments. It does not embed a board
 - `espp/audio` `Es8388Codec`. Documented as playback for the M5Stack Tab5. It pulls the espp C++ framework. `esp_codec_dev` covers both directions.
 - No registry component implements the M144 STM32 protocol at `0x33`.
 
-The CoreS3 BSP also depends on LVGL, camera, LCD, touch, BMI270, and USB. At M1, read its Kconfig and disable every capability it allows except I2C. If LVGL cannot be compiled out, report the flash delta and stop.
+The CoreS3 BSP Kconfig has no switch for LVGL, camera, LCD, touch, BMI270, or USB. The component manager still builds them. The M1 link drops LVGL: `liblvgl__lvgl.a` is 21 MB on disk and contributes 0 bytes to `esp-nam.elf`. Image size is 912416 bytes, 86080 above the M0 image of 826336. `espressif/bmi270` forces `bmi270_impl_init` with `-u` and occupies 13048 bytes. Application code does not call it.
 
 ## Module catalog
 
