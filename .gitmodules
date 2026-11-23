@@ -1,0 +1,3 @@
+[submodule "third_party/NeuralAmpModelerCore"]
+	path = third_party/NeuralAmpModelerCore
+	url = git@github.com:sdatkinson/NeuralAmpModelerCore.git

@@ -1,0 +1,144 @@
+# Architecture
+
+## Purpose
+
+ESP-IDF firmware that runs Neural Amp Modeler on an M5Stack CoreS3 with the Audio Module (ES8388). The live chain is mono guitar in, processed audio out, at 48 kHz in blocks of 64 frames.
+
+## Non-goals
+
+Headless in the first milestones. No touch UI. No SD card model loading. No noise gate, tone stack, or cabinet IR. No coyopedal code. The model is embedded in flash. The chain is input gain, NAM, output normalization.
+
+## Hardware
+
+| Signal | GPIO | Device |
+| --- | --- | --- |
+| I2C SCL | 11 | ES8388 `0x10`, module MCU `0x33` |
+| I2C SDA | 12 | same bus |
+| I2S MCLK | 7 | ES8388 slave, 256 × 48 kHz = 12.288 MHz |
+| I2S BCK | 0 | |
+| I2S WS | 6 | |
+| I2S DOUT (ESP to codec) | 13 | |
+| I2S DIN (codec to ESP) | 14 | |
+
+Audio Module Config B. The module is exclusive with the CoreS3 internal mic and speaker. Those pins collide on GPIO 0 and GPIO 14. Internal audio stays disabled.
+
+Module MCU registers used: `0x00` microphone enable, `0x20` headphone insert status. Source: M144 I2C protocol, address `0x33`.
+
+## Layering
+
+Dependency points from the application to libraries only.
+
+A library takes pins, rates, and buffers as arguments. It does not embed a board pin map, a model choice, a console, or a FreeRTOS task.
+
+`main/` may include library headers. Libraries do not include `main/` headers.
+
+## Registry decisions
+
+### Adopt
+
+- `espressif/m5stack_core_s3` 4.1.0. Requires IDF >= 5.4. Use `bsp_i2c_init` and `bsp_i2c_get_handle` only. `BSP_I2C_SCL` is GPIO 11. `BSP_I2C_SDA` is GPIO 12. Declared at M1. Not linked at M0.
+- `espressif/esp_codec_dev` 1.6.2. ES8388 playback and record. Control through `audio_codec_new_i2c_ctrl` on the BSP bus. Data through `audio_codec_new_i2s_data`, `esp_codec_dev_read`, and `esp_codec_dev_write`. Declared at M1.
+
+### Reject
+
+- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. They drive the onboard AW88298 and ES7210. `BSP_I2S_MCLK` is GPIO 0, `BSP_I2S_SCLK` is GPIO 34, `BSP_I2S_LCLK` is GPIO 33, `BSP_I2S_DOUT` is GPIO 13, `BSP_I2S_DSIN` is GPIO 14. That is not Config B. GPIO 0 and GPIO 14 collide with Config B.
+- `espp/audio` `Es8388Codec`. Documented as playback for the M5Stack Tab5. It pulls the espp C++ framework. `esp_codec_dev` covers both directions.
+- No registry component implements the M144 STM32 protocol at `0x33`.
+
+The CoreS3 BSP also depends on LVGL, camera, LCD, touch, BMI270, and USB. At M1, read its Kconfig and disable every capability it allows except I2C. If LVGL cannot be compiled out, report the flash delta and stop.
+
+## Module catalog
+
+| Module | Layer | Path | Role | Must not |
+| --- | --- | --- | --- | --- |
+| `nam_core` | submodule | `third_party/NeuralAmpModelerCore` | Upstream NeuralAmpModelerCore sources. Not an IDF component. | Live under `components/`. IDF script-parses every `components/*/CMakeLists.txt` before `EXCLUDE_COMPONENTS`, and upstream `project()` is not scriptable. |
+| `nam` | library | `components/nam` | Compiles the 16 `NAM/**/*.cpp` files. Public include path is `NAM/`. Defines `NAM_SAMPLE_FLOAT` and `NAM_ENABLE_A2_FAST`. | Embed a model, start a task, touch GPIO. |
+| `audio_module` | library | `components/audio_module` | M1. STM32 `0x33` mic enable and jack detect on the BSP I2C handle. | Write ES8388 registers. Run on the audio task. |
+| `nam_amp` | library | `components/nam_amp` | M2. Only caller of `nam::DSP::process`. PCM conversion, gain, normalize, bypass. | Start a task, touch GPIO, log. |
+| `m5stack_core_s3` | registry | managed | M1. I2C bus only. | Display init. `bsp_audio_*`. |
+| `esp_codec_dev` | registry | managed | M1. ES8388 `0x10` and I2S data. | Be called inside `DSP::process`. |
+| `main` | application | `main/` | Boot, pin map, blob choice, tasks, console. | DSP math. `DSP::process`. |
+| `board_audio` | application | `main/board_audio` | M1. Config B I2S and `es8388_codec_new`. Returns `esp_codec_dev_handle_t`. | Call `bsp_audio_init`. |
+| `audio_task` | application | `main/audio_task` | M3. Core 1. `esp_codec_dev_read`, `nam_amp`, `esp_codec_dev_write`. | Implement chain math. |
+| `console` | application | `main/console` | M3. Core 0. Writes gain and bypass atomics. | Block the audio task. |
+| `nam_to_blob.py` | host | `tools/nam_to_blob.py` | M2. `.nam` to flash blob. | Link into firmware. |
+
+M0 links `main` and `nam` only.
+
+## Interaction
+
+- Boot, M1 onward: `app_main` calls `bsp_i2c_init`, then `audio_module`, then `board_audio`, then `get_dsp` and `Reset` off the audio path, then starts `audio_task` and the console.
+- `nam_amp` is the only caller of `DSP::process`. `audio_task` calls `nam_amp` only.
+- `esp_codec_dev` is the only caller of ES8388 registers. `audio_module` is the only caller of `0x33`. Both use `bsp_i2c_get_handle`.
+- I2S DMA buffers belong to the channel created by `board_audio`. `audio_task` owns the PCM block and the float workspace. `nam_core` objects own the Eigen state allocated in `Reset`.
+- The console never blocks the audio task. The audio task does not log on the hot path. The console drains counters.
+
+## Diagrams
+
+```mermaid
+flowchart LR
+    hostPy[nam_to_blob.py] -->|blob in flash| namCore[nam_core]
+    guitar[Guitar] --> codec[ES8388]
+    codec <-->|"I2S Config B"| codecDev[esp_codec_dev]
+    codecDev <-->|"64-frame PCM"| audioTask[audio_task]
+    audioTask -->|"block plus gain"| namAmp[nam_amp]
+    namAmp -->|"DSP::process"| namCore
+    codec --> phones[Headphones]
+    console[console] -.->|"atomics: gain bypass"| audioTask
+    bsp[m5stack_core_s3 I2C] --> codecDev
+    modMcu[audio_module 0x33] --> codec
+    appMain[main boot] --> bsp
+    appMain --> codecDev
+    appMain --> namCore
+    appMain --> audioTask
+    appMain --> console
+```
+
+```mermaid
+sequenceDiagram
+    participant Main as app_main
+    participant Bsp as m5stack_core_s3
+    participant Board as board_audio
+    participant Mod as audio_module
+    participant NAM as nam_core
+    participant Audio as audio_task
+    Main->>Bsp: bsp_i2c_init
+    Main->>Mod: mic open on 0x33
+    Main->>Board: open ES8388 and Config B I2S
+    Main->>NAM: get_dsp blob then Reset
+    Main->>Audio: spawn core 1
+    Main->>Main: start console
+```
+
+```mermaid
+sequenceDiagram
+    participant Codec as esp_codec_dev
+    participant Audio as audio_task
+    participant Amp as nam_amp
+    participant NAM as nam_core
+    Codec->>Audio: esp_codec_dev_read
+    Audio->>Amp: process block
+    Amp->>Amp: int to float plus input gain
+    Amp->>NAM: process 64 frames
+    NAM-->>Amp: float out
+    Amp->>Amp: normalize plus float to int
+    Amp-->>Audio: PCM block
+    Audio->>Codec: esp_codec_dev_write
+```
+
+```mermaid
+flowchart LR
+    uart[UART line] --> console
+    console -->|"atomic gain"| audioTask[audio_task]
+    console -->|"atomic bypass"| audioTask
+    audioTask -->|"cycle watermark"| console
+    console -->|"stats print"| uart
+```
+
+## Real-time rules
+
+Inside the 64-frame audio path: no heap, no I2C, no logging. `Reset`, `get_dsp`, and codec setup run off that path. One block is 64 frames at 48 kHz, 1.333 ms.
+
+## Data formats
+
+`.nam` JSON on the host becomes a blob via `tools/nam_to_blob.py`. The blob is embedded in the application. `main` builds `nam::dspData` and calls `get_dsp`. `nam::DSP::Reset(48000, 64)` sizes the Eigen buffers. `nam_amp` calls `process`.
