@@ -4,13 +4,29 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-23 — Watchdog idle hook splits the sample dump
+
+- Symptom: Both models print `frames 2048`, `blocks 32`, and cycle counts. `offline render done` and `passthrough running` follow. The console also prints `esp_task_wdt_reset(731): task not found` about every 10 ms, including in the middle of hex words.
+- Root cause: `esp_task_wdt_delete` on the idle tasks leaves the idle hook registered. That hook still calls `esp_task_wdt_reset`. With the idle task unsubscribed, the reset logs `task not found` on the same UART as the sample dump. One 64-frame block measures about 58 ms, so the earlier multi-second backtrace was the watchdog print itself.
+- Fix: `esp_task_wdt_deinit` for the offline render, then `esp_task_wdt_init` with the 5 s idle-task configuration. Deinit removes the idle hook.
+- Files: `main/main.cpp`
+- Validation: pass. The sample dump has no `task_wdt` lines. `compare_dump.py` reports `frames 2048 of 96000` and `max_abs_error` 1.990702e-08 for `wavenet_a1_standard`, 5.20958565e-09 for `A2`.
+
+### 2026-11-23 — Offline NAM render trips the task watchdog
+
+- Symptom: After `NAM core 0.6.0`, the monitor prints `task_wdt` every 5 s. IDLE0 did not reset. CPU 0 is `main`. The backtrace stays in `nam_amp_render` → `WaveNet::process` → `std::tanh` and Eigen GEMM. No `model wavenet_a1_standard` line.
+- Root cause: The task watchdog watches the idle tasks with a 5 s timeout. The first timeout printed a long backtrace at 115200 baud, and that print kept IDLE0 from running, so the timeout repeated. One 64-frame block later measured about 58 ms. Feeding the watchdog from `main` does not feed IDLE0.
+- Fix: Unsubscribe both idle tasks from the task watchdog for the offline render and subscribe them again afterwards. Render the first 2048 frames (32 blocks). `tools/compare_dump.py` compares that prefix with the host golden.
+- Files: `main/main.cpp`, `tools/compare_dump.py`, `ARCHITECTURE.md`
+- Validation: the panic backtrace stopped. The idle hook still logged. See the entry above.
+
 ### 2026-11-23 — TRS output buzzes in the TRRS jack
 
 - Symptom: TRS input is audible. A constant buzz remains with the input disconnected. The listening plug is a stereo TRS plug, in the module's TRRS jack.
 - Root cause: register `0x10` was left at its power-up value, 0 (CTIA). A TRS sleeve meets the TRRS ring. National mode puts ground on that ring. CTIA puts the mic contact there, so the headphone return sits on the mic node. The headphones are not an OMTP headset. Register `0x10` only maps the jack contacts. M5's TRS example writes `AUDIO_HPMODE_NATIONAL` (1). Register `0x11` was also left untouched. The TRS input jack and the headset mic share LIN1.
 - Fix: write `0x10` = 1 and `0x11` = 0. The TRS input mic at `0x00` stays open.
 - Files: `components/audio_module/audio_module.c`, `components/audio_module/include/audio_module.h`, `main/main.cpp`, `ARCHITECTURE.md`
-- Validation: pending. Pass is the source without the constant buzz. An open mic jack at 24 dB can still contribute a low hum.
+- Validation: the constant buzz is gone. A low buzz remains with the input open. ES8388 `ADCPOWER` 0x09 already has the mic bias off. PGA is 24 dB on an open LIN1/RIN1, and the passthrough plays that ADC noise.
 
 ### 2026-11-23 — Passthrough opens the codec at -96 dB
 

@@ -65,7 +65,7 @@ The CoreS3 BSP Kconfig has no switch for LVGL, camera, LCD, touch, BMI270, or US
 | `console` | application | `main/console` | M3. Core 0. Writes gain and bypass atomics. | Block the audio task. |
 | `nam_to_blob.py` | host | `tools/nam_to_blob.py` | M2. `.nam` to flash blob. | Link into firmware. |
 
-M0 links `main` and `nam` only.
+M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds `wavenet_a1_standard.enb`, `A2.enb`, and `example_audio/input.wav`. The CPU clock for the cycle measurement is 240 MHz. The M2 image is 1377296 bytes.
 
 ## Interaction
 
@@ -143,4 +143,4 @@ Inside the 64-frame audio path: no heap, no I2C, no logging. `Reset`, `get_dsp`,
 
 ## Data formats
 
-`.nam` JSON on the host becomes a blob via `tools/nam_to_blob.py`. The blob is embedded in the application. `main` builds `nam::dspData` and calls `get_dsp`. `nam::DSP::Reset(48000, 64)` sizes the Eigen buffers. `nam_amp` calls `process`.
+`.nam` JSON on the host becomes an ENB1 blob via `tools/nam_to_blob.py`. The blob is little-endian: magic `ENB1`, string lengths, sample rate, version, architecture, config JSON, metadata JSON, then float32 weights. Nested weight arrays in the config are `{"enam": [offset, count]}` into that table. Top-level weights occupy the front of the table and are not inside the config. `main` builds `nam::dspData` from the blob and calls `get_dsp`. `nam::DSP::Reset(48000, 64)` sizes the Eigen buffers. `nam_amp_render` calls `process`. At M2 that render runs in `app_main` on the first 2048 frames of the embedded `input.wav`, before the passthrough task starts. The host golden remains the full file. `tools/compare_dump.py` compares the device prefix.
