@@ -63,11 +63,15 @@ static int cmd_stats(int argc, char **argv)
     const double process_ms =
         stats.cycles_mean == 0 ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    /* Same-period pipeline: I2S delay is DMA_DESC * block_ms when NAM plays. */
+    /* Two-stage NAM adds one 64-frame hop on top of the I2S DMA depth. */
     const double i2s_latency_ms = BOARD_AUDIO_DMA_DESC * block_ms;
     constexpr double kCodecGroupDelayMs = 0.60;
-    const double total_latency_ms =
-        stats.output_nam ? (i2s_latency_ms + kCodecGroupDelayMs) : (i2s_latency_ms + kCodecGroupDelayMs);
+    const double pipeline_ms = stats.output_nam != 0 ? block_ms : 0.0;
+    const double total_latency_ms = i2s_latency_ms + kCodecGroupDelayMs + pipeline_ms;
+    const double stage_a_ms =
+        stats.stage_a_cycles == 0 ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
+    const double stage_b_ms =
+        stats.stage_b_cycles == 0 ? 0.0 : (static_cast<double>(stats.stage_b_cycles) * 1000.0) / cpu_hz;
     printf("blocks %lu\n", static_cast<unsigned long>(stats.blocks));
     printf("nam_blocks %lu\n", static_cast<unsigned long>(stats.nam_blocks));
     printf("nam_played %lu\n", static_cast<unsigned long>(stats.nam_played));
@@ -75,6 +79,11 @@ static int cmd_stats(int argc, char **argv)
     printf("io_errors %lu\n", static_cast<unsigned long>(stats.io_errors));
     printf("cycles_max %lu\n", static_cast<unsigned long>(stats.cycles_max));
     printf("cycles_mean %lu\n", static_cast<unsigned long>(stats.cycles_mean));
+    printf("stage_a_cycles %lu\n", static_cast<unsigned long>(stats.stage_a_cycles));
+    printf("stage_b_cycles %lu\n", static_cast<unsigned long>(stats.stage_b_cycles));
+    printf("stage_a_ms %.3f\n", stage_a_ms);
+    printf("stage_b_ms %.3f\n", stage_b_ms);
+    printf("overflows %lu\n", static_cast<unsigned long>(stats.overflows));
     printf("budget_cycles %lu\n", static_cast<unsigned long>(stats.budget_cycles));
     printf("process_ms %.2f\n", process_ms);
     printf("i2s_latency_ms %.2f\n", i2s_latency_ms);
@@ -180,8 +189,8 @@ void console_start(void)
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "nam> ";
-    /* get_dsp_namb parses the .namb file on this task. */
-    repl_config.task_stack_size = 32768;
+    /* Model load and S3 tuning run on this task. The tuner workspace is in PSRAM. */
+    repl_config.task_stack_size = 16384;
     repl_config.task_priority = 2;
     repl_config.task_core_id = 0;
     const esp_err_t repl_err = esp_console_new_repl_stdio(&repl_config, &repl);

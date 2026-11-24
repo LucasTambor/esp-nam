@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-24 — Two model loads tuned at once
+
+- Symptom: Boot logged `tuning deluxe_nano.namb`, then a console `model deluxe_full.namb` logged a second `tuning` 0.5 s later. Both calls share the tuner worker and the SRAM arena.
+- Root cause: `console_start` runs before `model_store_prepare`. `audio_task_hold_nam` is not a mutex, so a second caller returned while the first load was still inside `prepare_tuned`.
+- Fix: `model_store_prepare`, `model_store_load`, and `clear_model` take one mutex before the audio hold.
+- Files: `main/model_store.cpp`
+- Validation: pass. After the fix, boot loaded `/sdcard/deluxe_full.namb.s3cache` once. `stats`: `nam_played 7202`, `missed 0`, `stage_a_ms 0.976`, `stage_b_ms 1.058`, `output_nam 1`. No second `tuning` line.
+
 ### 2026-11-23 — LSTM result never reaches the DAC
 
 - Symptom: `model lstm.nam` prints output gain 19.84 dB and `bypass 0`. `stats` shows `nam_blocks 1891`, `nam_played 0`, `output_nam 0`, `missed 14191`, `cycles_mean 357941`, `cycles_max 553566`, `budget_cycles 320000`, `process_ms 1.49`. The headphones stay dry.
