@@ -4,6 +4,22 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-23 — LSTM result never reaches the DAC
+
+- Symptom: `model lstm.nam` prints output gain 19.84 dB and `bypass 0`. `stats` shows `nam_blocks 1891`, `nam_played 0`, `output_nam 0`, `missed 14191`, `cycles_mean 357941`, `cycles_max 553566`, `budget_cycles 320000`, `process_ms 1.49`. The headphones stay dry.
+- Root cause: The DAC takes a block only when `s_done_cycles` is at or under 320000, and the mean is 357941. `nam_task` also calls `vTaskDelay(1)` before publishing an over-budget block. The tick rate is 100 Hz, so that wait is 10 ms. Finished blocks appear about once per tick and then fail the cycle test. The LSTM cell calls `tanhf` because `using_fast_tanh` is false.
+- Fix: `app_main` calls `Activation::enable_fast_tanh()` before audio starts. `nam_task` publishes `s_done_seq` before any delay, and delays only when the block exceeds 4 ms.
+- Files: `main/main.cpp`, `main/audio_task.cpp`, `ARCHITECTURE.md`
+- Validation: pass. `model lstm.nam`, `gain_db -2.0`, `output_db 19.84`, `bypass 0`. `blocks 155126`, `nam_blocks 137349`, `nam_played 137345`, `missed 14`, `io_errors 0`, `cycles_max 376814`, `cycles_mean 163616`, `budget_cycles 320000`, `process_ms 0.68`, `output_nam 1`.
+
+### 2026-11-23 — Stored Philippe model aborts boot
+
+- Symptom: Boot prints `task_wdt` for IDLE0 while `main` is inside `WaveNet::prewarm`, then `nam_task create failed`, then `ESP_ERROR_CHECK` aborts in `console_start` at `esp_console_new_repl_stdio`. The chip reboots and repeats. The stored name is `Phillipe P LaneyGH100S-Lo-AfterBreakUp-ESR0,001.nam`. After the read, internal heap is 9467 bytes.
+- Root cause: `model_store_prepare` loads that model before `nam_task` (24576 bytes) and the console task (32768 bytes) allocate their stacks from internal RAM. The resident model leaves 9467 bytes. `console_start` treats the failed create as fatal, and NVS still names the same file, so the next boot does it again. `Reset` also runs longer than the 5 s idle-task watchdog.
+- Fix: Start the audio tasks and the console first, with bypass on. Load the stored model after those stacks exist, and publish it with `audio_task_release_nam`. Pause the task watchdog around `Reset`. A failed console create logs and returns.
+- Files: `main/main.cpp`, `main/model_store.cpp`, `main/audio_task.cpp`, `main/console.cpp`, `ARCHITECTURE.md`
+- Validation: pending. Boot reaches `nam> ` with the Philippe model loaded and no `task_wdt` line. `hear` plays the rendered half-second.
+
 ### 2026-11-23 — Live A2 starves the DAC and IDLE1
 
 - Symptom: Constant loud buzz in the headphones. Every 5 s the log shows `task_wdt` for IDLE1 on CPU 1. The backtrace is `audio_task` inside the WaveNet Eigen product.

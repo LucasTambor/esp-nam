@@ -4,10 +4,13 @@
 
 #include "esp_console.h"
 #include "esp_err.h"
+#include "esp_log.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+static const char *TAG = "console";
 
 static int cmd_gain(int argc, char **argv)
 {
@@ -119,6 +122,13 @@ static int cmd_model(int argc, char **argv)
     return model_store_load(name);
 }
 
+static int cmd_hear(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return audio_task_hear();
+}
+
 void console_start(void)
 {
     const esp_console_cmd_t gain = {
@@ -166,11 +176,21 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t hear = {
+        .command = "hear",
+        .help = "Record 0.5 s, render the loaded model, play the result",
+        .hint = nullptr,
+        .func = cmd_hear,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
     ESP_ERROR_CHECK(esp_console_cmd_register(&models));
     ESP_ERROR_CHECK(esp_console_cmd_register(&model));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&hear));
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
@@ -179,6 +199,10 @@ void console_start(void)
     repl_config.task_stack_size = 32768;
     repl_config.task_priority = 2;
     repl_config.task_core_id = 0;
-    ESP_ERROR_CHECK(esp_console_new_repl_stdio(&repl_config, &repl));
+    const esp_err_t repl_err = esp_console_new_repl_stdio(&repl_config, &repl);
+    if (repl_err != ESP_OK) {
+        ESP_LOGE(TAG, "console repl failed: %s", esp_err_to_name(repl_err));
+        return;
+    }
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }

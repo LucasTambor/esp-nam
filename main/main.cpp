@@ -1,3 +1,4 @@
+#include "activations.h"
 #include "audio_module.h"
 #include "audio_task.h"
 #include "board_audio.h"
@@ -18,8 +19,6 @@ extern "C" void app_main(void)
 
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(bsp_i2c_init());
-    float output_gain_db = 0.0f;
-    const bool has_model = model_store_prepare(&output_gain_db);
     ESP_ERROR_CHECK(audio_module_init(bsp_i2c_get_handle()));
     ESP_ERROR_CHECK(audio_module_set_mic_enabled(true));
     ESP_ERROR_CHECK(audio_module_set_headset_mic_enabled(false));
@@ -41,12 +40,15 @@ extern "C" void app_main(void)
     esp_log_level_set("i2s_common", ESP_LOG_ERROR);
     esp_log_level_set("I2S_IF", ESP_LOG_ERROR);
 
-    audio_task_start(dev, model_store_dsp(), output_gain_db);
-    if (!has_model) {
-        audio_task_set_bypass(1);
-    }
+    /* LSTM cells read this flag. The default path calls libm tanhf per sample. */
+    nam::activations::Activation::enable_fast_tanh();
+    /* Task stacks come from internal RAM. A stored model is loaded after they exist. */
+    audio_task_start(dev, nullptr, 0.0f);
+    audio_task_set_bypass(1);
     const int dma_ms = (2 * BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG, "Live chain running. DMA %d ms both ways. A late NAM block stays off the DAC. Commands: gain, bypass, stats, models, model.",
+    ESP_LOGI(TAG, "Live chain running. DMA %d ms both ways. A late NAM block stays off the DAC. Commands: gain, bypass, stats, models, model, hear.",
              dma_ms);
     console_start();
+    float output_gain_db = 0.0f;
+    model_store_prepare(&output_gain_db);
 }
