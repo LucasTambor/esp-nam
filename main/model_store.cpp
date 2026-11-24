@@ -167,7 +167,7 @@ static void clear_model(void)
     log_model();
 }
 
-bool model_store_prepare(float *output_gain_db)
+bool model_store_prepare(void)
 {
     char stored[kNameMax + 1] = "";
     const bool has_stored = nvs_read(stored);
@@ -187,7 +187,6 @@ bool model_store_prepare(float *output_gain_db)
                     audio_task_release_nam(s_live.get(), s_gain_db);
                     audio_task_set_bypass(0);
                     log_model();
-                    *output_gain_db = s_gain_db;
                     return true;
                 } catch (const std::exception &err) {
                     ESP_LOGE(TAG, "%s rejected: %s", stored, err.what());
@@ -204,14 +203,8 @@ bool model_store_prepare(float *output_gain_db)
     }
 
     remember("none", 0.0f);
-    *output_gain_db = 0.0f;
     log_model();
     return false;
-}
-
-nam::DSP *model_store_dsp(void)
-{
-    return s_live.get();
 }
 
 const char *model_store_name(void)

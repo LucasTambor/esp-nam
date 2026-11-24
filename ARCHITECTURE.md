@@ -68,15 +68,13 @@ The CoreS3 BSP Kconfig has no switch for LVGL, camera, LCD, touch, BMI270, or US
 | `board_audio` | application | `main/board_audio` | M1. Config B I2S and `es8388_codec_new`. Returns `esp_codec_dev_handle_t`. | Call `bsp_audio_init`. |
 | `audio_task` | application | `main/audio_task` | M3. Core 1. `audio_task` reads and writes every I2S period. `nam_task` on the same core calls `nam_amp`. The DAC gets that NAM block only when its cycle count is inside the block budget. | Implement chain math. |
 | `console` | application | `main/console` | M3. Core 0. Writes gain and bypass atomics. | Block the audio task. |
-| `nam_to_blob.py` | host | `tools/nam_to_blob.py` | M2. `.nam` to flash blob. | Link into firmware. |
 
-M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model blobs plus `example_audio/input.wav`. The CPU clock is 240 MHz. The M2 image is 1377296 bytes. The M3 image drops the wav embed and is 1064240 bytes. The card-loading image drops the embedded blobs and is 1134464 bytes (`0x114f80`).
+M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model blobs plus `example_audio/input.wav`. The CPU clock is 240 MHz. The M2 image is 1377296 bytes. The M3 image drops the wav embed and is 1064240 bytes. The card-loading image drops the embedded blobs and is 1136576 bytes (`0x1157c0`).
 
 ## Interaction
 
 - Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, `audio_module`, `board_audio`, then starts `audio_task` and `nam_task` on core 1 and the console on core 0. The chain starts in bypass. `model_store_prepare` then mounts the card, reads NVS key `nam/model`, and when that file exists loads it with `nam::get_dsp` and `Reset(48000, 64)`. The task watchdog is paused for that `Reset`. No stored name, or a missing file, leaves bypass on. The console is the USB serial port.
 - `models` lists `*.nam` in the card root. `model <file.nam>` holds the NAM task, frees the live model, loads that file, publishes the new `DSP`, and writes the name to NVS. `model none` clears NVS, frees the model, and sets bypass. The DAC copies the input while the hold is set or while no model is loaded. The card must be in the slot before boot. Files live in the root.
-- `hear` records 0.5 s while the DAC still copies the input, renders those frames through the loaded model on the console task, and plays the result four times. The DAC writes silence during the render. A full WaveNet block takes about 70 ms, so 375 blocks take about half a minute. The live DAC path still drops a NAM block that misses the 1.333 ms budget.
 - `nam_amp` is the only caller of `DSP::process`. `nam_task` calls `nam_amp`. `audio_task` does the I2S read and write. `app_main` enables fast tanh before the tasks start. `nam_task` publishes a finished block before it delays, and it delays only when that block exceeds 4 ms. The DAC still receives the block only when its cycle count is inside the 320,000 budget.
 - `esp_codec_dev` is the only caller of ES8388 registers. `audio_module` is the only caller of `0x33`. Both use `bsp_i2c_get_handle`.
 - I2S DMA buffers belong to the channel created by `board_audio`. `audio_task` owns the PCM block and the float workspace. `nam_core` objects own the Eigen state allocated in `Reset`.
@@ -87,7 +85,6 @@ M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model bl
 
 ```mermaid
 flowchart LR
-    hostPy[nam_to_blob.py] -.->|unused, .nam is native| modelStore[model_store]
     sdCard[microSD .nam] -->|bsp_sdcard_mount| modelStore
     nvs[NVS nam/model] -->|persisted name| modelStore
     modelStore -->|get_dsp| namCore[nam_core]
@@ -163,8 +160,8 @@ Inside the 64-frame audio path: no heap, no I2C, no logging, no card access. `Re
 
 A `.nam` file is the JSON NAM Core already accepts. `nam::get_dsp(std::filesystem::path)` in `NAM/get_dsp.cpp` reads it through `validate_nam_file` (`NAM/nam_file.cpp`): the root object must contain `version`, `architecture`, `config`, and `weights`. Versions `0.5.0` through `0.7.0` are the range that checker accepts. The card file stays a `.nam`. This firmware does not rewrite it. `get_dsp` copies the weights into `std::vector<float>` and the `DSP` object's Eigen state on the heap; allocations above 16 KB go to PSRAM (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384`). After `get_dsp` returns the card file is closed and `DSP::process` reads only RAM.
 
-The selection is the filename string in NVS namespace `nam`, key `model`. `model_store_prepare` reads it on boot. `model <file.nam>` writes it on a successful load. `model none` erases it. No stored key, an absent card, or a missing file leaves no model loaded; `app_main` then sets bypass and the DAC copies the input. `tools/nam_to_blob.py` and the ENB1 format are no longer on the live path.
+The selection is the filename string in NVS namespace `nam`, key `model`. `model_store_prepare` reads it on boot. `model <file.nam>` writes it on a successful load. `model none` erases it. No stored key, an absent card, or a missing file leaves no model loaded; `app_main` then sets bypass and the DAC copies the input.
 
-`nam_amp_render` calls `process`. The M2 check rendered the first 2048 frames of the embedded `input.wav` in `app_main` before the passthrough task. The host golden remains the full file. `tools/compare_dump.py` compares that prefix. M3 does not repeat the dump. The live block is `nam_amp_process`: left int16 sample in, both int16 samples out, input gain, and the plugin normalized output (0 dB, plus `-18 - loudness` when the model has loudness).
+The live block is `nam_amp_process`: left int16 sample in, both int16 samples out, input gain, and the plugin normalized output (0 dB, plus `-18 - loudness` when the model has loudness).
 
 `example_models/A2.nam` is 665758 bytes. The console task stack is 32768 bytes because `get_dsp` parses that JSON on the console task. The live model is freed before a replacement parse so both objects are not resident together.

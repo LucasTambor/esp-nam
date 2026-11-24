@@ -46,9 +46,8 @@ extern "C" void app_main(void)
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_bypass(1);
     const int dma_ms = (2 * BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG, "Live chain running. DMA %d ms both ways. A late NAM block stays off the DAC. Commands: gain, bypass, stats, models, model, hear.",
+    ESP_LOGI(TAG, "Live chain running. DMA %d ms both ways. A late NAM block stays off the DAC. Commands: gain, bypass, stats, models, model.",
              dma_ms);
     console_start();
-    float output_gain_db = 0.0f;
-    model_store_prepare(&output_gain_db);
+    model_store_prepare();
 }

@@ -3,47 +3,6 @@
 #include "esp_cpu.h"
 
 #include <cmath>
-#include <cstring>
-
-int nam_amp_render(nam::DSP &dsp, const float *input, float *output, int frames, int block_frames,
-                   nam_amp_report *report)
-{
-    if (input == nullptr || output == nullptr || report == nullptr || frames < 0 || block_frames <= 0 ||
-        block_frames > 64) {
-        return -1;
-    }
-
-    report->blocks = 0;
-    report->cycles_max = 0;
-    report->cycles_sum = 0;
-
-    int done = 0;
-    while (done < frames) {
-        const int count = (frames - done) < block_frames ? (frames - done) : block_frames;
-        NAM_SAMPLE in_block[64] = {};
-        NAM_SAMPLE out_block[64] = {};
-        for (int i = 0; i < count; i++) {
-            in_block[i] = input[done + i];
-        }
-        NAM_SAMPLE *in_ptr = in_block;
-        NAM_SAMPLE *out_ptr = out_block;
-
-        const uint32_t start = esp_cpu_get_cycle_count();
-        dsp.process(&in_ptr, &out_ptr, count);
-        const uint32_t elapsed = esp_cpu_get_cycle_count() - start;
-
-        for (int i = 0; i < count; i++) {
-            output[done + i] = out_block[i];
-        }
-        if (elapsed > report->cycles_max) {
-            report->cycles_max = elapsed;
-        }
-        report->cycles_sum += elapsed;
-        report->blocks++;
-        done += count;
-    }
-    return 0;
-}
 
 float nam_amp_output_gain_db(const nam::DSP &dsp)
 {
@@ -78,17 +37,10 @@ static int16_t clamp_i16(float sample)
 }
 
 int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *output, int frames, float input_gain_lin,
-                    float output_gain_lin, bool bypass, uint32_t *cycles)
+                    float output_gain_lin, uint32_t *cycles)
 {
     if (input == nullptr || output == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
         return -1;
-    }
-
-    if (bypass) {
-        const uint32_t start = esp_cpu_get_cycle_count();
-        memcpy(output, input, static_cast<size_t>(frames) * 2 * sizeof(int16_t));
-        *cycles = esp_cpu_get_cycle_count() - start;
-        return 0;
     }
 
     NAM_SAMPLE in_block[64] = {};

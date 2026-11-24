@@ -18,7 +18,7 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 - Root cause: `model_store_prepare` loads that model before `nam_task` (24576 bytes) and the console task (32768 bytes) allocate their stacks from internal RAM. The resident model leaves 9467 bytes. `console_start` treats the failed create as fatal, and NVS still names the same file, so the next boot does it again. `Reset` also runs longer than the 5 s idle-task watchdog.
 - Fix: Start the audio tasks and the console first, with bypass on. Load the stored model after those stacks exist, and publish it with `audio_task_release_nam`. Pause the task watchdog around `Reset`. A failed console create logs and returns.
 - Files: `main/main.cpp`, `main/model_store.cpp`, `main/audio_task.cpp`, `main/console.cpp`, `ARCHITECTURE.md`
-- Validation: pending. Boot reaches `nam> ` with the Philippe model loaded and no `task_wdt` line. `hear` plays the rendered half-second.
+- Validation: pending. Boot reaches `nam> ` with the Philippe model loaded and no `task_wdt` line.
 
 ### 2026-11-23 — Live A2 starves the DAC and IDLE1
 
