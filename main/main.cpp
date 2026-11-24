@@ -47,9 +47,11 @@ extern "C" void app_main(void)
     /* Task stacks come from internal RAM. A stored model is loaded after they exist. */
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_bypass(1);
-    const int dma_ms = (2 * BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG, "Live chain running. DMA %d ms both ways. A late NAM block stays off the DAC. Commands: gain, bypass, stats, models, model.",
-             dma_ms);
+    const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
+    ESP_LOGI(TAG,
+             "Live chain running. I2S latency %d ms. Same-period NAM with 1100 us deadline. Commands: gain, bypass, "
+             "stats, models, model.",
+             i2s_ms);
     console_start();
     model_store_prepare();
 }

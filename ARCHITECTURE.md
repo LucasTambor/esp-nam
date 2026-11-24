@@ -2,11 +2,11 @@
 
 ## Purpose
 
-ESP-IDF firmware that runs Neural Amp Modeler on an M5Stack CoreS3 with the Audio Module (ES8388). The live chain is mono guitar in, processed audio out, at 48 kHz in blocks of 64 frames.
+ESP-IDF firmware that runs Neural Amp Modeler on an M5Stack CoreS3 with the Audio Module (ES8388). The live chain is mono guitar in, processed audio out, at 48 kHz in blocks of 64 frames. Models load from microSD as `.namb` only. End-to-end acoustic latency target is `<= 5.0 ms`.
 
 ## Non-goals
 
-Headless in the first milestones. No touch UI. No noise gate, tone stack, or cabinet IR. No coyopedal code. No embedded model blobs. The chain is input gain, NAM, output normalization. A `.nam` file in the card root is the only model source. The selection is stored in NVS and restored on boot. No model means bypass.
+Headless UI. No noise gate, tone stack, or cabinet IR. No coyopedal code. No embedded model blobs. No `.nam` JSON parsing in firmware. The chain is input gain, NAM, output normalization. A `.namb` file in the card root is the only model source. The selection is stored in NVS and restored on boot. No model means bypass.
 
 ## Hardware
 
@@ -38,130 +38,103 @@ A library takes pins, rates, and buffers as arguments. It does not embed a board
 
 `main/` may include library headers. Libraries do not include `main/` headers.
 
+Submodules under `third_party/` stay unmodified except the authorized 2-line v0.6.0 fix in `third_party/nam-binary-loader/namb/get_dsp_namb.cpp` (`#include <NAM/wavenet/model.h>`, `head_dilation = 1`).
+
 ## Registry decisions
 
 ### Adopt
 
-- `espressif/m5stack_core_s3` 4.1.0. Requires IDF >= 5.4. Use `bsp_i2c_init` and `bsp_i2c_get_handle` only. `BSP_I2C_SCL` is GPIO 11. `BSP_I2C_SDA` is GPIO 12. Declared at M1. Not linked at M0.
-- `espressif/esp_codec_dev` 1.5.11, pulled by the BSP. `m5stack_core_s3` 4.1.0 requires `~1.5`, so `^1.6.2` does not solve. The driver stores an 8-bit address and shifts it: `ES8388_CODEC_DEFAULT_ADDR` `0x20` is 7-bit `0x10`. Control through `audio_codec_new_i2c_ctrl` on the BSP bus. Data through `audio_codec_new_i2s_data`, `esp_codec_dev_read`, and `esp_codec_dev_write`. `es8388_open` selects LIN1/RIN1 and 16-bit I2S. Slot width follows that open path.
+- `espressif/m5stack_core_s3` 4.1.0. Requires IDF >= 5.4. Use `bsp_i2c_init` and `bsp_i2c_get_handle` only. `BSP_I2C_SCL` is GPIO 11. `BSP_I2C_SDA` is GPIO 12.
+- `espressif/esp_codec_dev` 1.5.x, pulled by the BSP. The driver stores an 8-bit address and shifts it: `ES8388_CODEC_DEFAULT_ADDR` `0x20` is 7-bit `0x10`. Control through `audio_codec_new_i2c_ctrl` on the BSP bus. Data through `audio_codec_new_i2s_data`, `esp_codec_dev_read`, and `esp_codec_dev_write`.
+- `espressif/esp-dsp` `^1.8.2`. PIE `_aes3` float kernels (`dsps_dotprod_f32_aes3`, `dsps_mulc_f32_ae32`) for A2EspS3Model head convolution and `nam_amp` gain.
 
 ### Reject
 
-- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. They drive the onboard AW88298 and ES7210. `BSP_I2S_MCLK` is GPIO 0, `BSP_I2S_SCLK` is GPIO 34, `BSP_I2S_LCLK` is GPIO 33, `BSP_I2S_DOUT` is GPIO 13, `BSP_I2S_DSIN` is GPIO 14. That is not Config B. GPIO 0 and GPIO 14 collide with Config B.
+- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. They drive the onboard AW88298 and ES7210. That is not Config B. GPIO 0 and GPIO 14 collide with Config B.
 - `espp/audio` `Es8388Codec`. Documented as playback for the M5Stack Tab5. It pulls the espp C++ framework. `esp_codec_dev` covers both directions.
+- `espressif/esp-nn`. Quantized `s8`/`s16` kernels only. No `float32` WaveNet path. Rejected for A2 inference.
 - No registry component implements the M144 STM32 protocol at `0x33`.
-
-The CoreS3 BSP Kconfig has no switch for LVGL, camera, LCD, touch, BMI270, or USB. The component manager still builds them. The M1 link drops LVGL: `liblvgl__lvgl.a` is 21 MB on disk and contributes 0 bytes to `esp-nam.elf`. Image size is 912416 bytes, 86080 above the M0 image of 826336. `espressif/bmi270` forces `bmi270_impl_init` with `-u` and occupies 13048 bytes. Application code does not call it.
 
 ## Module catalog
 
 | Module | Layer | Path | Role | Must not |
 | --- | --- | --- | --- | --- |
-| `nam_core` | submodule | `third_party/NeuralAmpModelerCore` | Upstream NeuralAmpModelerCore sources. Not an IDF component. | Live under `components/`. IDF script-parses every `components/*/CMakeLists.txt` before `EXCLUDE_COMPONENTS`, and upstream `project()` is not scriptable. |
-| `nam` | library | `components/nam` | Compiles the 16 `NAM/**/*.cpp` files. Public include path is `NAM/`. Defines `NAM_SAMPLE_FLOAT` and `NAM_ENABLE_A2_FAST`. | Embed a model, start a task, touch GPIO. |
-| `audio_module` | library | `components/audio_module` | M1. STM32 `0x33` mic enable and jack detect on the BSP I2C handle. | Write ES8388 registers. Run on the audio task. |
-| `nam_amp` | library | `components/nam_amp` | Only caller of `nam::DSP::process`. M2 renders a float buffer. M3 converts one int16 block, applies input gain, normalizes output, and can bypass. | Start a task, touch GPIO, log. |
-| `m5stack_core_s3` | registry | managed | M1. I2C bus only. | Display init. `bsp_audio_*`. |
-| `esp_codec_dev` | registry | managed | M1. ES8388 `0x10` and I2S data. | Be called inside `DSP::process`. |
-| `main` | application | `main/` | Boot, pin map, tasks, console. | DSP math. `DSP::process`. |
-| `model_store` | application | `main/model_store` | Mounts the card through `bsp_sdcard_mount`. Reads the NVS-selected `.nam` name and loads it with `nam::get_dsp` and `Reset(48000, 64)`. `model <file.nam>` loads and persists a name. `model none` clears NVS and frees the model. No model means bypass. | Parse weights itself. Call `DSP::process`. Start a task. Embed a model. |
-| `board_audio` | application | `main/board_audio` | M1. Config B I2S and `es8388_codec_new`. Returns `esp_codec_dev_handle_t`. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task` | M3. Core 1. `audio_task` reads and writes every I2S period. `nam_task` on the same core calls `nam_amp`. The DAC gets that NAM block only when its cycle count is inside the block budget. | Implement chain math. |
-| `console` | application | `main/console` | M3. Core 0. Writes gain and bypass atomics. | Block the audio task. |
-
-M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model blobs plus `example_audio/input.wav`. The CPU clock is 240 MHz. The M2 image is 1377296 bytes. The M3 image drops the wav embed and is 1064240 bytes. The card-loading image drops the embedded blobs and is 1136576 bytes (`0x1157c0`).
+| `nam_core` | submodule | `third_party/NeuralAmpModelerCore` | Upstream NeuralAmpModelerCore sources. Not an IDF component. | Live under `components/`. |
+| `nam-binary-loader` | submodule | `third_party/nam-binary-loader` | `.namb` format + `get_dsp_namb`. Host `nam2namb` builds from its `CMakeLists.txt`. | Sit under `components/` (`project()`). |
+| `nam` | library | `components/nam` | Compiles trimmed NAM Core (no `nam_file`/`wav`/`container`/`sequential`). Defines `NAM_SAMPLE_FLOAT` and `NAM_ENABLE_A2_FAST`. | Embed a model, start a task, touch GPIO. |
+| `namb` | library | `components/namb` | Compiles upstream `get_dsp_namb.cpp`, A2 binary detector, `A2EspS3Model`. OS-agnostic `nam_parallel_fn`. | FreeRTOS headers, board pins. |
+| `audio_module` | library | `components/audio_module` | STM32 `0x33` mic enable and jack detect on the BSP I2C handle. | Write ES8388 registers. |
+| `es8388_audio` | library | `components/es8388_audio` | Board-agnostic ES8388 + full-duplex I2S open. Pins/rates/DMA via config struct. | Embed Config B pins. |
+| `nam_amp` | library | `components/nam_amp` | Only caller of `nam::DSP::process`. int16 PCM, gain, loudness normalize, FPU clamp. | Start a task, touch GPIO. |
+| `m5stack_core_s3` | registry | managed | I2C bus + SD mount. | Display init. `bsp_audio_*`. |
+| `esp_codec_dev` | registry | managed | ES8388 `0x10` and I2S data. | Be called inside `DSP::process`. |
+| `esp-dsp` | registry | managed | PIE float DSP kernels. | Replace NAM topology. |
+| `main` | application | `main/` | Boot, Config B pins, tasks, console, model store. | DSP math. `DSP::process`. |
+| `model_store` | application | `main/model_store` | SD `.namb` + NVS `nam/model`. Calls `nam::get_dsp_namb`. | Call `DSP::process`. |
+| `board_audio` | application | `main/board_audio` | Config B pins into `es8388_audio_open`. | Call `bsp_audio_init`. |
+| `audio_task` | application | `main/audio_task` | Core 0 I/O + worker. Core 1 NAM. Same-period 1100 us deadline. | Implement chain math. |
+| `console` | application | `main/console` | Core 0 USB REPL. | Block the audio task. |
 
 ## Interaction
 
-- Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, `audio_module`, `board_audio`, then starts `audio_task` and `nam_task` on core 1 and the console on core 0. The chain starts in bypass. `model_store_prepare` then mounts the card, reads NVS key `nam/model`, and when that file exists loads it with `nam::get_dsp` and `Reset(48000, 64)`. The task watchdog is paused for that `Reset`. No stored name, or a missing file, leaves bypass on. The console is the USB serial port.
-- `models` lists `*.nam` in the card root. `model <file.nam>` holds the NAM task, frees the live model, loads that file, publishes the new `DSP`, and writes the name to NVS. `model none` clears NVS, frees the model, and sets bypass. The DAC copies the input while the hold is set or while no model is loaded. The card must be in the slot before boot. Files live in the root.
-- `nam_amp` is the only caller of `DSP::process`. `nam_task` calls `nam_amp`. `audio_task` does the I2S read and write. `app_main` enables fast tanh before the tasks start. `nam_task` publishes a finished block before it delays, and it delays only when that block exceeds 4 ms. The DAC still receives the block only when its cycle count is inside the 320,000 budget.
-- `esp_codec_dev` is the only caller of ES8388 registers. `audio_module` is the only caller of `0x33`. Both use `bsp_i2c_get_handle`.
-- I2S DMA buffers belong to the channel created by `board_audio`. `audio_task` owns the PCM block and the float workspace. `nam_core` objects own the Eigen state allocated in `Reset`.
-- The console never blocks the audio task. The audio task does not log on the hot path. The console drains counters.
-- `audio_task` priority is 19 and `nam_task` priority is 18, both pinned to core 1. The I2S task preempts the model. A finished NAM block reaches the DAC only when its cycle count is inside the 1.333 ms budget. Every other period copies the input to the output, so the codec keeps a continuous stream. After an over-budget block, `nam_task` delays one tick and IDLE1 runs.
+- Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, `audio_module`, `board_audio`, `namb_init`, then starts `audio_task` (Core 0), `nam_task` (Core 1), `nam_worker0` (Core 0), and the console (Core 0). The chain starts in bypass. `model_store_prepare` mounts the card, reads NVS key `nam/model`, and loads `.namb` via `get_dsp_namb` + `Reset(48000, 64)`.
+- `models` lists `*.namb` in the card root. `model <file.namb>` holds NAM, frees the live model, loads the file into a buffer, calls `get_dsp_namb`, publishes, and writes NVS. `model none` clears NVS and sets bypass.
+- A2-shaped WaveNets instantiate `A2EspS3Model` (internal SRAM rings, IRAM kernels, esp-dsp head). Non-A2 WaveNets use generic `WaveNetConfig`.
+- Same-period pipeline: `audio_task` reads, submits to `nam_task`, arms a 1100 us `ESP_TIMER_ISR`, waits for done or deadline, then writes. Missed deadlines play dry input.
+- Dual-core WaveNet: after each layer `_ring_write`, Core 1 runs frames `[0..31]` and Core 0 worker runs `[32..63]` via `nam_parallel_fn`.
+- Latency geometry at `BOARD_AUDIO_DMA_DESC = 2`: I2S `2 * 1.333 = 2.67 ms` + ES8388 group delay `~0.60 ms` ≈ `3.27 ms` total.
 
 ## Diagrams
 
 ```mermaid
 flowchart LR
-    sdCard[microSD .nam] -->|bsp_sdcard_mount| modelStore
+    sdCard[microSD .namb] -->|bsp_sdcard_mount| modelStore
     nvs[NVS nam/model] -->|persisted name| modelStore
-    modelStore -->|get_dsp| namCore[nam_core]
+    modelStore -->|get_dsp_namb| nambLib[components/namb]
+    nambLib --> namCore[nam_core]
     guitar[Guitar] --> codec[ES8388]
     codec <-->|"I2S Config B"| codecDev[esp_codec_dev]
-    codecDev <-->|"64-frame PCM"| audioTask[audio_task]
-    audioTask -->|"input when the model is idle"| namTask[nam_task]
+    codecDev <-->|"64-frame PCM"| audioTask[audio_task Core0]
+    audioTask -->|"same-period notify"| namTask[nam_task Core1]
+    namTask -->|"parallel slices"| worker0[nam_worker0 Core0]
     namTask -->|"block plus gain"| namAmp[nam_amp]
-    namAmp -->|"DSP::process"| namCore
+    namAmp -->|"DSP::process"| nambLib
     codec --> phones[Headphones]
     console[console] -.->|"atomics: gain bypass"| audioTask
     console -.->|"model command"| modelStore
-    bsp[m5stack_core_s3 I2C] --> codecDev
-    modMcu[audio_module 0x33] --> codec
-    appMain[main boot] --> bsp
-    appMain --> codecDev
-    appMain --> modelStore
-    appMain --> audioTask
-    appMain --> console
 ```
 
 ```mermaid
 sequenceDiagram
-    participant Main as app_main
-    participant Bsp as m5stack_core_s3
-    participant Board as board_audio
-    participant Mod as audio_module
-    participant NAM as nam_core
-    participant Audio as audio_task
-    Main->>Bsp: bsp_i2c_init
-    Main->>Mod: mic open on 0x33
-    Main->>Board: open ES8388 and Config B I2S
-    Main->>Audio: spawn core 1, bypass on
-    Main->>Main: start console
-    Main->>Bsp: bsp_sdcard_mount
-    Main->>NAM: get_dsp from the NVS-selected .nam, then Reset
-```
-
-```mermaid
-sequenceDiagram
-    participant Codec as esp_codec_dev
-    participant Audio as audio_task
-    participant Worker as nam_task
-    participant Amp as nam_amp
-    participant NAM as nam_core
-    Codec->>Audio: esp_codec_dev_read
-    alt previous NAM block finished inside budget
-        Audio->>Codec: write NAM block
-    else
-        Audio->>Codec: write the input block
+    participant Codec as ES8388_I2S_DMA
+    participant Core0IO as Core0_audio_task
+    participant Core1DSP as Core1_nam_task
+    participant Core0Wkr as Core0_nam_worker
+    Codec->>Core0IO: RX 64 frames
+    Core0IO->>Core1DSP: Submit + arm 1100 us timer
+    par WaveNet slices
+        Core1DSP->>Core1DSP: Frames 0..31
+        Core0Wkr->>Core0Wkr: Frames 32..63
     end
-    Audio->>Worker: notify when the previous job is done
-    Worker->>Amp: process block
-    Amp->>NAM: process 64 frames
-    NAM-->>Amp: float out
-    Amp-->>Worker: int16 block and cycle count
-```
-
-```mermaid
-flowchart LR
-    uart[UART line] --> console
-    console -->|"atomic gain"| audioTask[audio_task]
-    console -->|"atomic bypass"| audioTask
-    audioTask -->|"cycle watermark"| console
-    console -->|"stats print"| uart
+    Core1DSP-->>Core0IO: Done notify
+    Core0IO->>Codec: Same-period TX write
 ```
 
 ## Real-time rules
 
-Inside the 64-frame audio path: no heap, no I2C, no logging, no card access. `Reset`, `get_dsp`, and codec setup run off that path. A console `model` command holds `nam_task` before it frees or replaces the `DSP`. One block is 64 frames at 48 kHz, 1.333 ms. The I2S write runs every period. A NAM block past that budget stays off the DAC, and that period copies the input through.
+Inside the 64-frame audio path: no heap, no I2C, no logging, no card access. `Reset`, `get_dsp_namb`, and codec setup run off that path. A console `model` command holds `nam_task` before it frees or replaces the `DSP`. One block is 64 frames at 48 kHz, 1.333 ms. The I2S write runs every period. A NAM block past the 1100 us deadline stays off the DAC for that period; the period copies the input through.
 
 ## Data formats
 
-A `.nam` file is the JSON NAM Core already accepts. `nam::get_dsp(std::filesystem::path)` in `NAM/get_dsp.cpp` reads it through `validate_nam_file` (`NAM/nam_file.cpp`): the root object must contain `version`, `architecture`, `config`, and `weights`. Versions `0.5.0` through `0.7.0` are the range that checker accepts. The card file stays a `.nam`. This firmware does not rewrite it. `get_dsp` copies the weights into `std::vector<float>` and the `DSP` object's Eigen state on the heap; allocations above 16 KB go to PSRAM (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384`). After `get_dsp` returns the card file is closed and `DSP::process` reads only RAM.
+A `.namb` file is the Tone3000 binary NAM format (magic `NAMB`, format version 1). Host conversion:
 
-The selection is the filename string in NVS namespace `nam`, key `model`. `model_store_prepare` reads it on boot. `model <file.nam>` writes it on a successful load. `model none` erases it. No stored key, an absent card, or a missing file leaves no model loaded; `app_main` then sets bypass and the DAC copies the input.
+```bash
+cmake -S third_party/nam-binary-loader -B build/nam2namb && cmake --build build/nam2namb --target nam2namb
+./build/nam2namb/nam2namb --slim 0.0 path/to/model.nam models/deluxe_nano.namb
+```
 
-The live block is `nam_amp_process`: left int16 sample in, both int16 samples out, input gain, and the plugin normalized output (0 dB, plus `-18 - loudness` when the model has loudness).
+`nam::get_dsp_namb(data, size)` validates CRC32 and constructs DSP via `create_dsp`. A2 shapes dispatch to `A2EspS3Model`. Firmware does not parse `.nam` JSON (`validate_nam_file` is not linked).
 
-`example_models/A2.nam` is 665758 bytes. The console task stack is 32768 bytes because `get_dsp` parses that JSON on the console task. The live model is freed before a replacement parse so both objects are not resident together.
+The selection is the filename string in NVS namespace `nam`, key `model`. Converted assets live in workspace `models/` (gitignored) for SD copy.
+
+The live block is `nam_amp_process`: left int16 sample in, both int16 samples out, input gain, and plugin normalized output (0 dB, plus `-18 - loudness` when the model has loudness).

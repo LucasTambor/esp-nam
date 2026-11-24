@@ -13,7 +13,8 @@ extern "C" {
 #define BOARD_AUDIO_BYTES_PER_SAMPLE 2
 #define BOARD_AUDIO_BLOCK_BYTES \
     (BOARD_AUDIO_BLOCK_FRAMES * BOARD_AUDIO_CHANNELS * BOARD_AUDIO_BYTES_PER_SAMPLE)
-#define BOARD_AUDIO_DMA_DESC 4
+/* 2 descriptors = 2.67 ms I2S buffering at 64 frames / 48 kHz. Fallback 3 if USB/SPI contention. */
+#define BOARD_AUDIO_DMA_DESC 2
 
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out);
 

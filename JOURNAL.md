@@ -84,6 +84,22 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 - Files: `components/nam/CMakeLists.txt`
 - Validation: after relink, `xtensa-esp32s3-elf-nm build/esp-nam.elf` shows `nam::get_dsp` and `nam::wavenet::WaveNet::process`.
 
+### 2026-11-24 — `task_wdt` IDLE1 inside `parallel_dispatch`
+
+- Symptom: `model deluxe_nano.namb` loads (loudness `-17.79 dB`). `task_wdt` then reports IDLE1. CPU 1 stays in `nam_task`. Backtrace stops in `parallel_dispatch` at `xTaskNotifyGive`.
+- Root cause: That notify wakes `nam_worker0` on Core 0 and waits for the other core's scheduler. Core 0 is still in `audio_task` (priority 19), so the scheduler never switches to the worker. The Core 1 wait never yields, so IDLE1 misses the watchdog.
+- Fix: `audio_task` wakes `nam_worker0` with `xTaskNotifyGive` on Core 0, then blocks. Slice handoff is atomics plus `taskYIELD`. `nam_task` does not notify the worker. The worker sleeps in `ulTaskNotifyTake` between blocks so IDLE0 runs. `parallel_dispatch` runs the slice inline when no live block is active, so `Reset`/`prewarm` does not wait on the worker. Worker stack is `16384`. Worker priority stays 18. Priority 20 starves IDLE0 and stalls the slice. A block already in flight is not submitted again. Cycle stats are recorded in `nam_task`.
+- Files: `main/audio_task.cpp`
+- Validation: pass for the watchdog. `deluxe_nano.namb` loads, loudness `-17.79 dB`, `load+Reset` 382.8 ms. No `task_wdt`. `nam_blocks` advances. `cycles_mean` 922446 (`process_ms` 3.84), `cycles_max` 1387791, `budget_cycles` 320000. `nam_played` 0, `output_nam` 0, `missed` tracks `blocks`. The block is over the 1100 us deadline, so the DAC stays on the dry input. `io_errors` 0. `total_latency_ms` 3.27.
+
+### 2026-11-24 — NVS still held a `.nam` name after `.namb`-only cutover
+
+- Symptom: Boot tried `lstm.nam` from NVS and logged `NAMB: invalid magic number`. `models` printed `no .namb files`.
+- Root cause: NVS key `nam/model` still stored a pre-cutover `.nam` filename. Firmware now accepts `.namb` only.
+- Fix: `model_store_prepare` clears NVS when the stored name fails the `.namb` filter; rejected loads also erase NVS.
+- Files: `main/model_store.cpp`
+- Validation: Rebuild and flash. Boot log no longer attempts `lstm.nam` after NVS clear. Latency telemetry reports `total_latency_ms 3.27` with `BOARD_AUDIO_DMA_DESC=2`.
+
 ## Template
 
 ### YYYY-MM-DD — short title

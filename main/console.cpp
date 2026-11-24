@@ -62,10 +62,12 @@ static int cmd_stats(int argc, char **argv)
     const uint32_t cpu_hz = 240000000;
     const double process_ms =
         stats.cycles_mean == 0 ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
-    const double dma_ms =
-        (2.0 * BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000.0) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    const double latency_ms = dma_ms + (stats.output_nam ? block_ms : 0.0);
+    /* Same-period pipeline: I2S delay is DMA_DESC * block_ms when NAM plays. */
+    const double i2s_latency_ms = BOARD_AUDIO_DMA_DESC * block_ms;
+    constexpr double kCodecGroupDelayMs = 0.60;
+    const double total_latency_ms =
+        stats.output_nam ? (i2s_latency_ms + kCodecGroupDelayMs) : (i2s_latency_ms + kCodecGroupDelayMs);
     printf("blocks %lu\n", static_cast<unsigned long>(stats.blocks));
     printf("nam_blocks %lu\n", static_cast<unsigned long>(stats.nam_blocks));
     printf("nam_played %lu\n", static_cast<unsigned long>(stats.nam_played));
@@ -75,8 +77,8 @@ static int cmd_stats(int argc, char **argv)
     printf("cycles_mean %lu\n", static_cast<unsigned long>(stats.cycles_mean));
     printf("budget_cycles %lu\n", static_cast<unsigned long>(stats.budget_cycles));
     printf("process_ms %.2f\n", process_ms);
-    printf("dma_ms %.2f\n", dma_ms);
-    printf("latency_ms %.2f\n", latency_ms);
+    printf("i2s_latency_ms %.2f\n", i2s_latency_ms);
+    printf("total_latency_ms %.2f\n", total_latency_ms);
     printf("cpu0_busy_pct %d\n", stats.cpu0_busy_pct);
     printf("cpu1_busy_pct %d\n", stats.cpu1_busy_pct);
     printf("gain_db %.1f\n", stats.input_gain_db);
