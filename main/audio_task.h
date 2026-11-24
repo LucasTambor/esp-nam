@@ -33,3 +33,7 @@ bool audio_task_hold_nam(void);
 
 /* Publish a new model. Call only after a successful hold, or before audio_task_start. */
 void audio_task_release_nam(nam::DSP *dsp, float output_gain_db);
+
+/* Record 0.5 s, render it through the loaded model, and play that result four times.
+ * The DAC is silent while the render runs. Returns 0 when playback finishes. */
+int audio_task_hear(void);

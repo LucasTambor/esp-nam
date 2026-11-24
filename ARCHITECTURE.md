@@ -74,9 +74,10 @@ M0 links `main` and `nam` only. M2 also links `nam_amp` and embeds both model bl
 
 ## Interaction
 
-- Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, then `model_store_prepare`. That mounts the card, reads the NVS key `nam/model`, and when that file exists loads it with `nam::get_dsp` and `Reset(48000, 64)`. When no name is stored or the file is absent, no model is loaded and `app_main` sets bypass. Then `audio_module`, `board_audio`, `audio_task` on core 1, and the console on core 0. The console is the USB serial port.
+- Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, `audio_module`, `board_audio`, then starts `audio_task` and `nam_task` on core 1 and the console on core 0. The chain starts in bypass. `model_store_prepare` then mounts the card, reads NVS key `nam/model`, and when that file exists loads it with `nam::get_dsp` and `Reset(48000, 64)`. The task watchdog is paused for that `Reset`. No stored name, or a missing file, leaves bypass on. The console is the USB serial port.
 - `models` lists `*.nam` in the card root. `model <file.nam>` holds the NAM task, frees the live model, loads that file, publishes the new `DSP`, and writes the name to NVS. `model none` clears NVS, frees the model, and sets bypass. The DAC copies the input while the hold is set or while no model is loaded. The card must be in the slot before boot. Files live in the root.
-- `nam_amp` is the only caller of `DSP::process`. `nam_task` calls `nam_amp`. `audio_task` does the I2S read and write.
+- `hear` records 0.5 s while the DAC still copies the input, renders those frames through the loaded model on the console task, and plays the result four times. The DAC writes silence during the render. A full WaveNet block takes about 70 ms, so 375 blocks take about half a minute. The live DAC path still drops a NAM block that misses the 1.333 ms budget.
+- `nam_amp` is the only caller of `DSP::process`. `nam_task` calls `nam_amp`. `audio_task` does the I2S read and write. `app_main` enables fast tanh before the tasks start. `nam_task` publishes a finished block before it delays, and it delays only when that block exceeds 4 ms. The DAC still receives the block only when its cycle count is inside the 320,000 budget.
 - `esp_codec_dev` is the only caller of ES8388 registers. `audio_module` is the only caller of `0x33`. Both use `bsp_i2c_get_handle`.
 - I2S DMA buffers belong to the channel created by `board_audio`. `audio_task` owns the PCM block and the float workspace. `nam_core` objects own the Eigen state allocated in `Reset`.
 - The console never blocks the audio task. The audio task does not log on the hot path. The console drains counters.
@@ -117,12 +118,12 @@ sequenceDiagram
     participant NAM as nam_core
     participant Audio as audio_task
     Main->>Bsp: bsp_i2c_init
-    Main->>Bsp: bsp_sdcard_mount
-    Main->>NAM: get_dsp from the NVS-selected .nam, then Reset
     Main->>Mod: mic open on 0x33
     Main->>Board: open ES8388 and Config B I2S
-    Main->>Audio: spawn core 1
+    Main->>Audio: spawn core 1, bypass on
     Main->>Main: start console
+    Main->>Bsp: bsp_sdcard_mount
+    Main->>NAM: get_dsp from the NVS-selected .nam, then Reset
 ```
 
 ```mermaid

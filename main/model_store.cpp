@@ -5,6 +5,7 @@
 #include "bsp/m5stack_core_s3.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "get_dsp.h"
 #include "nam_amp.h"
 #include "nvs.h"
@@ -92,7 +93,15 @@ static std::unique_ptr<nam::DSP> open_file(const char *name, float *gain_db)
     if (!dsp) {
         throw std::runtime_error("get_dsp returned empty");
     }
+    /* prewarm is one call and can run longer than the 5 s idle-task watchdog. */
+    const esp_task_wdt_config_t wdt = {
+        .timeout_ms = 5000,
+        .idle_core_mask = (1u << 0) | (1u << 1),
+        .trigger_panic = false,
+    };
+    esp_task_wdt_deinit();
     dsp->Reset(48000.0, BOARD_AUDIO_BLOCK_FRAMES);
+    esp_task_wdt_init(&wdt);
     *gain_db = nam_amp_output_gain_db(*dsp);
     log_heap("after read");
     return dsp;
@@ -168,16 +177,24 @@ bool model_store_prepare(float *output_gain_db)
         snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, stored);
         std::error_code exists_error;
         if (std::filesystem::exists(std::filesystem::path(path), exists_error)) {
-            try {
-                float gain_db = 0.0f;
-                s_live = open_file(stored, &gain_db);
-                remember(stored, gain_db);
-                log_model();
-                *output_gain_db = s_gain_db;
-                return true;
-            } catch (const std::exception &err) {
-                ESP_LOGE(TAG, "%s rejected: %s", stored, err.what());
-                s_live.reset();
+            if (!audio_task_hold_nam()) {
+                ESP_LOGW(TAG, "stored model %s busy.", stored);
+            } else {
+                try {
+                    float gain_db = 0.0f;
+                    s_live = open_file(stored, &gain_db);
+                    remember(stored, gain_db);
+                    audio_task_release_nam(s_live.get(), s_gain_db);
+                    audio_task_set_bypass(0);
+                    log_model();
+                    *output_gain_db = s_gain_db;
+                    return true;
+                } catch (const std::exception &err) {
+                    ESP_LOGE(TAG, "%s rejected: %s", stored, err.what());
+                    s_live.reset();
+                    audio_task_release_nam(nullptr, 0.0f);
+                    audio_task_set_bypass(1);
+                }
             }
         } else {
             ESP_LOGW(TAG, "stored model %s not on card.", stored);
