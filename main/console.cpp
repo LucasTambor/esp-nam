@@ -153,7 +153,7 @@ void console_start(void)
     };
     const esp_console_cmd_t models = {
         .command = "models",
-        .help = "List .nam files in the card root",
+        .help = "List .namb files in the card root",
         .hint = nullptr,
         .func = cmd_models,
         .argtable = nullptr,
@@ -162,8 +162,8 @@ void console_start(void)
     };
     const esp_console_cmd_t model = {
         .command = "model",
-        .help = "Load a .nam file, or none for bypass",
-        .hint = "<file.nam|none>",
+        .help = "Load a .namb file, or none for bypass",
+        .hint = "<file.namb|none>",
         .func = cmd_model,
         .argtable = nullptr,
         .func_w_context = nullptr,
@@ -178,7 +178,7 @@ void console_start(void)
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "nam> ";
-    /* get_dsp parses the .nam file on this task. */
+    /* get_dsp_namb parses the .namb file on this task. */
     repl_config.task_stack_size = 32768;
     repl_config.task_priority = 2;
     repl_config.task_core_id = 0;

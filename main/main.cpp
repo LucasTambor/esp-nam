@@ -7,6 +7,7 @@
 #include "esp_codec_dev.h"
 #include "esp_log.h"
 #include "model_store.h"
+#include "namb.h"
 #include "nvs_flash.h"
 #include "version.h"
 
@@ -42,6 +43,7 @@ extern "C" void app_main(void)
 
     /* LSTM cells read this flag. The default path calls libm tanhf per sample. */
     nam::activations::Activation::enable_fast_tanh();
+    nam::namb_init();
     /* Task stacks come from internal RAM. A stored model is loaded after they exist. */
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_bypass(1);

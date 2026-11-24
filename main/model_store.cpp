@@ -6,17 +6,21 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
-#include "get_dsp.h"
+#include "esp_timer.h"
 #include "nam_amp.h"
+#include "namb.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+
+#include <namb/get_dsp_namb.h>
 
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <exception>
-#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <vector>
 
 static const char *TAG = "model_store";
 static constexpr const char *kNvsNamespace = "nam";
@@ -46,21 +50,21 @@ static void log_model(void)
     }
 }
 
-static bool nam_filename(const char *name)
+static bool namb_filename(const char *name)
 {
     if (name == nullptr || name[0] == '\0' || name[0] == '.') {
         return false;
     }
     const size_t length = strlen(name);
-    if (length < 5 || length > kNameMax) {
+    if (length < 6 || length > kNameMax) {
         return false;
     }
     if (strchr(name, '/') != nullptr || strchr(name, '\\') != nullptr) {
         return false;
     }
-    const char *ext = name + length - 4;
+    const char *ext = name + length - 5;
     return ext[0] == '.' && (ext[1] == 'n' || ext[1] == 'N') && (ext[2] == 'a' || ext[2] == 'A') &&
-           (ext[3] == 'm' || ext[3] == 'M');
+           (ext[3] == 'm' || ext[3] == 'M') && (ext[4] == 'b' || ext[4] == 'B');
 }
 
 static void remember(const char *name, float gain_db)
@@ -84,14 +88,35 @@ static bool mount_card(void)
     return true;
 }
 
+static std::vector<uint8_t> read_file_bytes(const char *path)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        throw std::runtime_error("Cannot open NAMB file");
+    }
+    const std::streamsize file_size = file.tellg();
+    if (file_size <= 0) {
+        throw std::runtime_error("NAMB file empty");
+    }
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> data(static_cast<size_t>(file_size));
+    file.read(reinterpret_cast<char *>(data.data()), file_size);
+    if (!file) {
+        throw std::runtime_error("NAMB read failed");
+    }
+    return data;
+}
+
 static std::unique_ptr<nam::DSP> open_file(const char *name, float *gain_db)
 {
     char path[96];
     snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, name);
     log_heap("before read");
-    std::unique_ptr<nam::DSP> dsp = nam::get_dsp(std::filesystem::path(path));
+    const int64_t t0 = esp_timer_get_time();
+    std::vector<uint8_t> data = read_file_bytes(path);
+    std::unique_ptr<nam::DSP> dsp = nam::get_dsp_namb(data.data(), data.size());
     if (!dsp) {
-        throw std::runtime_error("get_dsp returned empty");
+        throw std::runtime_error("get_dsp_namb returned empty");
     }
     /* prewarm is one call and can run longer than the 5 s idle-task watchdog. */
     const esp_task_wdt_config_t wdt = {
@@ -102,8 +127,10 @@ static std::unique_ptr<nam::DSP> open_file(const char *name, float *gain_db)
     esp_task_wdt_deinit();
     dsp->Reset(48000.0, BOARD_AUDIO_BLOCK_FRAMES);
     esp_task_wdt_init(&wdt);
+    const int64_t t1 = esp_timer_get_time();
     *gain_db = nam_amp_output_gain_db(*dsp);
     log_heap("after read");
+    ESP_LOGI(TAG, "load+Reset %s in %.1f ms", name, (t1 - t0) / 1000.0);
     return dsp;
 }
 
@@ -169,14 +196,22 @@ static void clear_model(void)
 
 bool model_store_prepare(void)
 {
+    nam::namb_init();
+
     char stored[kNameMax + 1] = "";
-    const bool has_stored = nvs_read(stored);
+    bool has_stored = nvs_read(stored);
+
+    if (has_stored && !namb_filename(stored)) {
+        ESP_LOGW(TAG, "stored model %s is not .namb. Clearing NVS.", stored);
+        nvs_erase();
+        has_stored = false;
+    }
 
     if (has_stored && mount_card()) {
         char path[96];
         snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, stored);
-        std::error_code exists_error;
-        if (std::filesystem::exists(std::filesystem::path(path), exists_error)) {
+        std::ifstream probe(path, std::ios::binary);
+        if (probe.good()) {
             if (!audio_task_hold_nam()) {
                 ESP_LOGW(TAG, "stored model %s busy.", stored);
             } else {
@@ -193,6 +228,7 @@ bool model_store_prepare(void)
                     s_live.reset();
                     audio_task_release_nam(nullptr, 0.0f);
                     audio_task_set_bypass(1);
+                    nvs_erase();
                 }
             }
         } else {
@@ -225,7 +261,7 @@ int model_store_list(void)
     }
     int count = 0;
     while (struct dirent *entry = readdir(dir)) {
-        if (!nam_filename(entry->d_name)) {
+        if (!namb_filename(entry->d_name)) {
             continue;
         }
         printf("%s\n", entry->d_name);
@@ -233,7 +269,7 @@ int model_store_list(void)
     }
     closedir(dir);
     if (count == 0) {
-        printf("no .nam files\n");
+        printf("no .namb files\n");
     }
     return 0;
 }
@@ -249,8 +285,8 @@ int model_store_load(const char *name)
         printf("model none\n");
         return 0;
     }
-    if (!nam_filename(name)) {
-        printf("model <file.nam|none>\n");
+    if (!namb_filename(name)) {
+        printf("model <file.namb|none>\n");
         return 1;
     }
     if (!mount_card()) {
@@ -259,8 +295,8 @@ int model_store_load(const char *name)
     }
     char path[96];
     snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, name);
-    std::error_code exists_error;
-    if (!std::filesystem::exists(std::filesystem::path(path), exists_error)) {
+    std::ifstream probe(path, std::ios::binary);
+    if (!probe.good()) {
         printf("model absent: %s\n", name);
         return 1;
     }
@@ -269,8 +305,6 @@ int model_store_load(const char *name)
         return 1;
     }
 
-    /* The live model stays off the DAC while this parses. Free it first so the
-     * .nam DOM and the new Reset fit in PSRAM. */
     s_live.reset();
     try {
         float gain_db = 0.0f;
