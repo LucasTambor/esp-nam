@@ -171,7 +171,15 @@ static int cmd_stats(int argc, char **argv)
     printf("bypass %d\n", stats.bypass);
     printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
-    printf("model %s\n", model_store_name());
+
+    model_store_info_t minfo = {};
+    model_store_get_info(&minfo);
+    printf("model %s\n", minfo.name);
+    printf("model_loading %d\n", minfo.loading ? 1 : 0);
+    printf("model_arch %s\n", minfo.architecture);
+    printf("model_channels %d\n", minfo.channels);
+    printf("model_sr %.0f\n", minfo.sample_rate_hz);
+    printf("model_loudness_db %.2f\n", minfo.loudness_db);
     return 0;
 }
 
@@ -180,6 +188,32 @@ static int cmd_sd(int argc, char **argv)
     (void)argc;
     (void)argv;
     return sdcard_console_report();
+}
+
+static int cmd_models(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return model_store_list();
+}
+
+static int cmd_model(int argc, char **argv)
+{
+    if (argc == 1) {
+        return model_store_load(nullptr);
+    }
+    /* Join unquoted tokens so filenames with spaces (e.g. `model Ecstasy 101B Blue.nam`) work. */
+    char joined[MODEL_STORE_NAME_MAX + 1] = "";
+    size_t pos = 0;
+    for (int i = 1; i < argc; ++i) {
+        const int written = snprintf(joined + pos, sizeof(joined) - pos, "%s%s", (i > 1) ? " " : "", argv[i]);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(joined) - pos) {
+            printf("model name too long (max %d chars)\n", MODEL_STORE_NAME_MAX);
+            return 1;
+        }
+        pos += static_cast<size_t>(written);
+    }
+    return model_store_load(joined);
 }
 
 void console_start(void)
@@ -238,12 +272,32 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t models = {
+        .command = "models",
+        .help = "List .nam and .namb amp models on /sdcard",
+        .hint = nullptr,
+        .func = cmd_models,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    const esp_console_cmd_t model = {
+        .command = "model",
+        .help = "Load .nam/.namb model by filename or index, query status, or 'none' to clear",
+        .hint = "[<file.nam|index|none>]",
+        .func = cmd_model,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
     ESP_ERROR_CHECK(esp_console_cmd_register(&sd));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&models));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&model));
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();

@@ -40,7 +40,7 @@ Use 9 DuPont jumper wires between the **J1** 2x20 header on the `ESP32-P4X-Funct
 
 ### 4. MicroSD, Audio & USB Connections
 
-1. Insert a FAT32-formatted **microSD card** into the onboard **MicroSD Card Slot** (back of the `ESP32-P4X-Function-EV-Board`, 4-bit SDMMC Slot 0 on `GPIO39..44` powered via `LDO_VO4`).
+1. Copy one or more `.nam` (standard Neural Amp Modeler v0.5–v0.7 JSON, including Tone3000 `SlimmableContainer` A2 files) or `.namb` amp model files into the **root directory** of a FAT32-formatted **microSD card**, then insert the card into the onboard **MicroSD Card Slot** (back of the `ESP32-P4X-Function-EV-Board`, 4-bit SDMMC Slot 0 on `GPIO39..44` powered via `LDO_VO4`).
 2. Connect guitar / mono instrument source (3.5 mm TRS) to the **TRS input jack** on `M144`.
 3. Connect stereo headphones (3.5 mm stereo TRS plug) to the **TRRS headphone/headset jack** on `M144`.
 4. Connect the host computer via USB Type-C to the **USB Serial/JTAG** port (`/dev/ttyACM0`) and switch board power **ON**.
@@ -57,17 +57,24 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Exit `idf.py monitor` with `Ctrl+]`.
 
-## Gateway Touchscreen HMI (M2 Shell)
+## Gateway Touchscreen HMI (M3)
 
 - **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
 - **`BYPASS` Button**: Toggles CPU digital `I2S_NUM_0` passthrough (`BYPASS: ON` dry copy vs `BYPASS: OFF` active noise gate + input gain), synchronized bidirectionally with the serial `bypass` command.
-- **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard` after inserting or swapping a card.
+- **NAM Model Selector Bar** (bottom row):
+  - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan` and active-model indicator.
+  - **`<` / `>` Buttons**: Step asynchronously to the previous or next sorted model on `/sdcard`.
+  - **`X` Button**: Unloads the active model, frees PSRAM, and clears the NVS `nam/model` selection.
+  - **Model Metadata Readout & Right Status Pill**: Displays parsed architecture (`Slimmable(WaveNet)`, `WaveNet`, `LSTM`, `ConvNet`), channel count, sample rate, loudness, load time, and free PSRAM while live audio remains glitch-free in bypass during M3.
+- **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard`.
 
 ## Serial Console (`nam>`)
 
+- `models`: Mount `/sdcard` and list sorted `.nam` and `.namb` files with `[1..N]` indices and file sizes.
+- `model` / `model <file.nam|index|none>`: Query active model metadata, load a `.nam`/`.namb` model by filename (spaces supported without quotes) or 1-based index and persist in NVS (`nam/model`), or pass `none` to unload and clear NVS.
 - `sd`: Mount microSD card at `/sdcard` (4-bit SDMMC Slot 0) and print capacity, free space, and root directory files.
 - `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = raw ADC-to-DAC copy; `0` = active input-gain + noise-gate path).
 - `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback (`1` = analog loopback; `0` = normal I2S DAC output).
 - `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB).
 - `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release).
-- `stats`: Print CPU frequency, block/error/missed counters, latency, CPU load, `in_peak_db` / `out_peak_db`, and gain/gate/bypass state.
+- `stats`: Print CPU frequency, block/error/missed counters, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.

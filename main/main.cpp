@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "hmi/display_init.h"
 #include "hmi/gateway_ui.h"
+#include "model_store.h"
 #include "namb.h"
 #include "nvs_flash.h"
 #include "sdcard.h"
@@ -57,6 +58,7 @@ extern "C" void app_main(void)
     audio_task_set_bypass(1);
 
     sdcard_init();
+    model_store_init();
 
     lv_display_t *disp = display_init();
     if (disp != nullptr) {
@@ -64,7 +66,8 @@ extern "C" void app_main(void)
     }
 
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG, "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, stats, sd.",
+    ESP_LOGI(TAG,
+             "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, models, model, stats, sd.",
              i2s_ms);
     console_start();
 }

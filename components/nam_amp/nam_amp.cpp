@@ -20,6 +20,35 @@ float nam_amp_db_to_linear(float db)
     return powf(10.0f, db / 20.0f);
 }
 
+void nam_amp_prepare(nam::DSP &dsp, double sample_rate_hz, int block_frames, void (*yield_fn)(void))
+{
+    const int chunk = (block_frames > 0 && block_frames <= 64) ? block_frames : 64;
+    dsp.SetPrewarmOnReset(false);
+    dsp.Reset(sample_rate_hz, chunk);
+
+    const int total = dsp.GetPrewarmSamples();
+    if (total > 0 && dsp.NumInputChannels() == 1 && dsp.NumOutputChannels() == 1) {
+        alignas(16) NAM_SAMPLE zeros[64] = {};
+        alignas(16) NAM_SAMPLE sink[64] = {};
+        NAM_SAMPLE *in_ptr = zeros;
+        NAM_SAMPLE *out_ptr = sink;
+        int done = 0;
+        int blk = 0;
+        while (done < total) {
+            dsp.process(&in_ptr, &out_ptr, chunk);
+            done += chunk;
+            blk++;
+            if (yield_fn != nullptr && ((blk & 7) == 7)) {
+                yield_fn();
+            }
+        }
+    } else if (total > 0) {
+        dsp.prewarm();
+    }
+
+    dsp.SetPrewarmOnReset(true);
+}
+
 static inline int16_t clamp_i16_fpu(float sample)
 {
     if (sample > 1.0f) {
