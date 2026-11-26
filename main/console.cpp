@@ -3,6 +3,7 @@
 #include "audio_task.h"
 #include "board_audio.h"
 #include "model_store.h"
+#include "sdcard.h"
 
 #include "esp_console.h"
 #include "esp_err.h"
@@ -159,6 +160,8 @@ static int cmd_stats(int argc, char **argv)
     printf("total_latency_ms %.2f\n", total_latency_ms);
     printf("cpu0_busy_pct %d\n", stats.cpu0_busy_pct);
     printf("cpu1_busy_pct %d\n", stats.cpu1_busy_pct);
+    printf("in_peak_db %.1f\n", stats.input_peak_db);
+    printf("out_peak_db %.1f\n", stats.output_peak_db);
     printf("gain_db %.1f\n", stats.input_gain_db);
     printf("gate_enabled %d\n", stats.gate_enabled);
     printf("gate_db %.1f\n", stats.gate_threshold_db);
@@ -170,6 +173,13 @@ static int cmd_stats(int argc, char **argv)
     printf("output_nam %d\n", stats.output_nam);
     printf("model %s\n", model_store_name());
     return 0;
+}
+
+static int cmd_sd(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return sdcard_console_report();
 }
 
 void console_start(void)
@@ -212,9 +222,18 @@ void console_start(void)
     };
     const esp_console_cmd_t stats = {
         .command = "stats",
-        .help = "Blocks, missed deadlines, CPU, latency",
+        .help = "Blocks, missed deadlines, CPU, latency, peak levels",
         .hint = nullptr,
         .func = cmd_stats,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    const esp_console_cmd_t sd = {
+        .command = "sd",
+        .help = "Mount microSD on SDMMC Slot 0 and list /sdcard files",
+        .hint = nullptr,
+        .func = cmd_sd,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
@@ -224,6 +243,7 @@ void console_start(void)
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&sd));
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();

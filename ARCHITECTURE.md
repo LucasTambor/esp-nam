@@ -2,33 +2,37 @@
 
 ## Purpose
 
-ESP-IDF firmware that runs Neural Amp Modeler (`NAM Core`) on an **ESP32-P4X-Function-EV-Board** (ESP32-P4 chip revision v3.2, 400 MHz dual-core RISC-V, 32 MB 250 MHz Hex PSRAM) connected to an external **M5Stack Module Audio** (`SKU: M144`, `ES8388` codec + `STM32G030F6P6` MCU) over header `J1`. Audio runs at 48 kHz in 64-frame blocks (`1.333 ms` period). End-to-end latency target is `<= 5.0 ms`.
+ESP-IDF firmware that runs Neural Amp Modeler (`NAM Core`) on an **ESP32-P4X-Function-EV-Board** (ESP32-P4 chip revision v3.2, 400 MHz dual-core RISC-V, 32 MB 250 MHz Hex PSRAM) with an external **M5Stack Module Audio** (`SKU: M144`, `ES8388` codec + `STM32G030F6P6` MCU) over header `J1` and a **7-inch 1024x600 MIPI-DSI Touchscreen** (`EK79007` + `GT911`). Audio runs at 48 kHz in 64-frame blocks (`1.333 ms` period). End-to-end latency target is `<= 5.0 ms`.
 
-### Current Milestone State (M1)
+### Current Milestone State (M2)
 
-Target port and full-duplex audio bypass on `ESP32-P4X-Function-EV-Board` validated over USB Serial/JTAG (`nam>` console). Subsequent milestones add microSD + 1024x600 `GATEWAY` LVGL v9 HMI shell (M2), `.nam` loading (M3), live float `NAM Core` execution (M4), ESP32-P4 RISC-V PIE (`Xesppie`) real-time `A2-Full` acceleration (M5), 3-band `esp_ae_eq` equalizer (M6), and `.wav` Cabinet IR convolution (M7).
+Full-duplex `I2S_NUM_0` audio bypass/gate chain, 4-bit SDMMC Slot 0 microSD mounting (`/sdcard` with hot-insert `LDO_VO4` recovery and `sd` console inspection), lock-free input/output peak metering, and the `1024x600` LVGL v9 `GATEWAY` HMI base shell (left/right 24-LED peak meters, interactive Bypass button, and SD card status badge). Subsequent milestones add `.nam` loading + model bar (M3), live float `NAM Core` + Gate/Gain knobs (M4), ESP32-P4 RISC-V PIE (`Xesppie`) real-time `A2-Full` + Settings modal (M5), 3-band `esp_ae_eq` + EQ knobs (M6), and `.wav` Cabinet IR convolution + IR bar (M7).
 
 ## Hardware
 
-| Signal | `J1` Pin | ESP32-P4 GPIO / Rail | `M144` M-Bus Pin | Device / Role |
+| Signal | `J1` Pin / Bus | ESP32-P4 GPIO / Rail | Peripheral Pin | Device / Role |
 | --- | --- | --- | --- | --- |
-| Power | 1 | `3V3` | 12 (`SYS_3.3V`) | Powers `ES8388` (`AUDIO_VDD`) and `STM32G030` |
-| Ground | 6 | `GND` | 1 (`GND`) | Common reference |
-| I2C SDA | 3 | `GPIO7` (`BSP_I2C_SDA`) | 17 (`BUS_SDA`) | `I2C_NUM_1`: `ES8388` `0x10`, `STM32G030` `0x33` |
-| I2C SCL | 5 | `GPIO8` (`BSP_I2C_SCL`) | 18 (`BUS_SCL`) | Shared with onboard `ES8311` `0x18` and `GT911` `0x5D`/`0x14` |
-| I2S MCLK | 7 | `GPIO23` | 22 (`I2S_MCLK`) | `I2S_NUM_0` master, `256 * 48 kHz = 12.288 MHz` (`S1` = Config B) |
-| I2S BCK | 11 | `GPIO21` | 24 (`I2S_SCLK`) | `1.536 MHz` (`S1` = Config B) |
-| I2S WS | 12 | `GPIO22` | 21 (`I2S_LRCK`) | `48 kHz` |
-| I2S DOUT | 26 | `GPIO32` | 23 (`I2S_OUT`) | ESP32-P4 TX to `ES8388 DSDIN` |
-| I2S DIN | 29 | `GPIO33` | 26 (`I2S_IN`) | `ES8388 ASDOUT` to ESP32-P4 RX |
+| Audio 3.3 V | `J1` Pin 1 | `3V3` | `M144` M-Bus Pin 12 | Powers `ES8388` (`AUDIO_VDD`) and `STM32G030` |
+| Audio GND | `J1` Pin 6 | `GND` | `M144` M-Bus Pin 1 | Common ground |
+| I2C SDA | `J1` Pin 3 | `GPIO7` (`BSP_I2C_SDA`) | `M144` M-Bus Pin 17 + DSI Touch | `I2C_NUM_1`: `ES8388` `0x10`, `STM32G030` `0x33`, `GT911` `0x5D`/`0x14` |
+| I2C SCL | `J1` Pin 5 | `GPIO8` (`BSP_I2C_SCL`) | `M144` M-Bus Pin 18 + DSI Touch | Shared `I2C_NUM_1` bus |
+| I2S MCLK | `J1` Pin 7 | `GPIO23` | `M144` M-Bus Pin 22 | `I2S_NUM_0` master, `12.288 MHz` (`S1` = Config B) |
+| I2S BCK | `J1` Pin 11 | `GPIO21` | `M144` M-Bus Pin 24 | `1.536 MHz` (`S1` = Config B) |
+| I2S WS | `J1` Pin 12 | `GPIO22` | `M144` M-Bus Pin 21 | `48 kHz` |
+| I2S DOUT | `J1` Pin 26 | `GPIO32` | `M144` M-Bus Pin 23 | ESP32-P4 TX to `ES8388 DSDIN` |
+| I2S DIN | `J1` Pin 29 | `GPIO33` | `M144` M-Bus Pin 26 | `ES8388 ASDOUT` to ESP32-P4 RX |
+| LCD PWM | `J1` Pin 31 | `GPIO26` (`BSP_LCD_BACKLIGHT`) | LCD Adapter `J6` `PWM` | 7-inch LCD LEDC backlight |
+| LCD RST | `J1` Pin 38 | `GPIO27` (`BSP_LCD_RST`) | LCD Adapter `J6` `RST_LCD` | `EK79007` panel reset |
+| MIPI-DSI | Onboard FPC | Dedicated 2-lane DSI + `LDO_VO3` | LCD Adapter `J3` | `1024x600` @ 60 Hz RGB565 (`DMA2D`) |
+| MicroSD | Onboard Slot | `GPIO39..44` + `LDO_VO4` | SDMMC Slot 0 (4-bit) | High-speed FATFS at `/sdcard` |
 
-### Pin Selection Constraints
+### Pin Selection & Power Domain Notes
 
-Source: `ESP32-P4X-Function-EV-Board` User Guide (`J1` table), `espressif/esp32_p4_function_ev_board_noglib` `esp32_p4_function_ev_board.h`, ESP32-P4 Datasheet Section 2.2/2.3.5/3, and `M144_sch_moduleaudio_v10.pdf`.
+Source: `ESP32-P4X-Function-EV-Board` User Guide, `esp32_p4_function_ev_board.c`, ESP32-P4 Datasheet, `M144_sch_moduleaudio_v10.pdf`, and Everest `ES8388` Datasheet.
 
-- `GPIO21`, `GPIO22`, `GPIO23` (`VDD_IO_0`, 3.3 V) and `GPIO32`, `GPIO33` (`VDD_IO_4`, 3.3 V) are unrestricted Priority-2 HP GPIO Matrix pins.
-- Avoids strapping pins (`GPIO34..38`), UART0 (`GPIO37..38`), Pad JTAG (`GPIO2..5`), USB FS OTG (`GPIO19..20`), USB Serial/JTAG (`GPIO24..25`), ESP32-C6 SDIO/control (`GPIO6`, `GPIO14..18`, `GPIO54`), Ethernet IP101GR RMII/MDIO/RST (`GPIO28..31`, `GPIO34..35`, `GPIO49..52`), `LDO_VO4`-switched `VDD_IO_5` SDMMC bank (`GPIO39..48`), onboard `ES8311` (`I2S_NUM_1` `GPIO9..13`, PA `GPIO53`), and 7-inch LCD control lines (`GPIO26` PWM on `J1` pin 31, `GPIO27` RST on `J1` pin 38).
-- Module MCU registers (`0x33`): `0x00` = 1 enables TRS input jack bias/path; `0x10` = 1 (National) grounds the TRRS ring for a 3-pole stereo TRS headphone plug; `0x11` = 0 disables the headset mic; `0x20` reads headphone insertion status.
+- `GPIO21..23` (`VDD_IO_0`, 3.3 V) and `GPIO32..33` (`VDD_IO_4`, 3.3 V) avoid strapping pins (`GPIO34..38`), UART0 (`GPIO37..38`), Pad JTAG (`GPIO2..5`), USB (`GPIO19..20`, `GPIO24..25`), ESP32-C6 (`GPIO6`, `GPIO14..18`, `GPIO54`), Ethernet (`GPIO28..31`, `GPIO34..35`, `GPIO49..52`), `LDO_VO4`-powered `VDD_IO_5` (`GPIO39..48`), onboard `ES8311` (`GPIO9..13`, `GPIO53`), and LCD lines (`GPIO26..27`).
+- External jumper-wire I2C hardening: `board_audio_init_i2c()` enables the 7-cycle (`175 ns` at `40 MHz` XTAL) hardware digital glitch filter on `I2C_NUM_1` (`bsp_i2c_init()` leaves `glitch_ignore_cnt = 0`). `es8388_audio` and `audio_module` run external `M144` I2C devices (`0x10`, `0x33`) at `50 kHz` with 4-attempt bounded retries, program `ES8388` registers before enabling `12.288 MHz` `MCLK`, and set `GPIO_DRIVE_CAP_0` (`5 mA`, ~75-85 ohm source termination) on `I2S_NUM_0` output pads (`mclk`, `bclk`, `ws`, `dout`) to damp transmission-line ringing into `ES8388` Pin 1 (`MCLK`, adjacent to Pin 27/28 `SCL`/`SDA`).
+- `LDO_VO3` powers the MIPI-DSI D-PHY (`2500 mV` inside `bsp_display_new_with_handles`). `LDO_VO4` powers SDMMC Slot 0 (`VDD_IO_5`, `GPIO39..44`). `main/sdcard.c` calls `bsp_sdcard_unmount()` whenever `bsp_sdcard_mount()` fails so `LDO_VO4` is released and subsequent card insertions mount cleanly without reboot.
 
 ## Layering
 
@@ -44,15 +48,16 @@ Submodules under `third_party/` stay unmodified except the authorized 2-line v0.
 
 ### Adopt
 
-- `espressif/esp32_p4_function_ev_board_noglib` `5.2.*`. Provides `bsp_i2c_init` / `bsp_i2c_get_handle` (`GPIO7` SDA, `GPIO8` SCL on `I2C_NUM_1`), plus SDMMC Slot 0 (`LDO_VO4`) and MIPI-DSI / GT911 display hooks for subsequent milestones.
-- `espressif/esp_codec_dev` `~1.5`, pulled publicly by the BSP. Drives `ES8388` (`ES8388_CODEC_DEFAULT_ADDR` `0x20` 8-bit = `0x10` 7-bit) via `audio_codec_new_i2c_ctrl` and full-duplex `I2S_NUM_0` DMA via `audio_codec_new_i2s_data`.
-- `espressif/esp-dsp` `^1.8.2`. Provides ESP32-P4 RISC-V `_arp4` float dot-product kernels (`dsps_dotprod_f32` -> `dsps_dotprod_f32_arp4`) and `dsps_mulc_f32`.
+- `espressif/esp32_p4_function_ev_board_noglib` `5.2.*`. Shared `I2C_NUM_1` bus (`GPIO7`/`GPIO8`), 4-bit SDMMC Slot 0 (`bsp_sdcard_mount`), `EK79007` 1024x600 MIPI-DSI (`bsp_display_new_with_handles`), and `GT911` capacitive touch (`bsp_touch_new`).
+- `espressif/esp_codec_dev` `~1.5`. `ES8388` `0x10` control and `I2S_NUM_0` full-duplex DMA.
+- `espressif/esp-dsp` `^1.8.2`. ESP32-P4 `_arp4` float dot-product (`dsps_dotprod_f32_arp4`) and `dsps_mulc_f32`.
+- `lvgl/lvgl` `^9.6.0~1` and `espressif/esp_lvgl_adapter` `^0.8.0`. Thread-safe MIPI-DSI triple-partial buffer rendering (`DMA2D`) and `GT911` touch polling on Core 1 at priority `5` (stack in PSRAM).
 
 ### Reject
 
-- `espressif/m5stack_core_s3`. Targets `esp32s3` only; replaced by `esp32_p4_function_ev_board_noglib`.
-- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. Those drive the onboard mono `ES8311` (`I2S_NUM_1`, `GPIO9..13`) and `NS4150B` speaker PA (`GPIO53`), not the external stereo `ES8388` on `M144`.
-- `espp/audio` `Es8388Codec`. Playback-oriented wrapper pulling the `espp` framework; `esp_codec_dev` handles full-duplex ES8388 directly.
+- `espressif/m5stack_core_s3`. Targets `esp32s3` only.
+- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. Drives onboard mono `ES8311` (`I2S_NUM_1`) and `NS4150B` PA, not external stereo `ES8388`.
+- `espp/audio` `Es8388Codec`. Pulls `espp` C++ framework; `esp_codec_dev` covers full-duplex directly.
 - `espressif/esp-nn`. Quantized CNN kernels without a WaveNet dilated-stack implementation.
 - No registry component implements the `M144` `STM32G030` register protocol at `0x33`.
 
@@ -66,35 +71,42 @@ Submodules under `third_party/` stay unmodified except the authorized 2-line v0.
 | `namb` | library | `components/namb` | `.namb` parser + A2 detector (`dsps_dotprod_f32`). | FreeRTOS headers, board pins. |
 | `nam_amp` | library | `components/nam_amp` | Sole caller of `nam::DSP::process`; RISC-V `fcvt.w.s` clamp, gain, loudness norm. | Start a task, touch GPIO. |
 | `audio_module` | library | `components/audio_module` | `M144` `STM32G030` (`0x33`) mic/jack configuration and headphone detect. | Write `ES8388` registers. |
-| `es8388_audio` | library | `components/es8388_audio` | Board-agnostic `ES8388` + full-duplex `I2S` open and analog mixer `hw_bypass` control. | Embed board pins. |
-| `esp32_p4_function_ev_board_noglib` | registry | managed | Shared `I2C_NUM_1` bus (`GPIO7`/`GPIO8`), SDMMC, MIPI-DSI/GT911 (M2+). | `bsp_audio_*`. |
+| `es8388_audio` | library | `components/es8388_audio` | Board-agnostic `ES8388` + full-duplex `I2S` open and analog mixer `hw_bypass`. | Embed board pins. |
+| `esp32_p4_function_ev_board_noglib` | registry | managed | `I2C_NUM_1`, 4-bit SDMMC Slot 0, `EK79007` MIPI-DSI, `GT911` touch. | `bsp_audio_*`. |
+| `esp_lvgl_adapter` + `lvgl` | registry | managed | LVGL v9 worker task (Core 1, prio 5, PSRAM stack), DSI flush, touch input. | Preempt `audio_task`. |
 | `esp_codec_dev` | registry | managed | `ES8388` `0x10` control and `I2S_NUM_0` DMA read/write. | Be called inside `DSP::process`. |
 | `esp-dsp` | registry | managed | ESP32-P4 `_arp4` DSP kernels. | Replace NAM topology. |
-| `main` | application | `main/main.cpp` | Boot, `M144` jack setup, bypass startup, console launch. | Call `DSP::process`. |
-| `board_audio` | application | `main/board_audio.c` | `J1` `I2S_NUM_0` pin map into `es8388_audio_open`. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task.cpp` | Core 0 I2S DMA loop, bypass, noise gate, Core 1 `nam_stage_b` worker. | Call `DSP::process` directly. |
-| `console` | application | `main/console.cpp` | USB Serial/JTAG REPL (`bypass`, `hw_bypass`, `gain`, `gate`, `stats`). | Block `audio_task`. |
-| `model_store` | application | `main/model_store.cpp` | SD/NVS model lifecycle (activated in M2/M3). | Call `DSP::process`. |
+| `main` | application | `main/main.cpp` | Boot, `M144` setup, audio start, `sdcard_init`, `display_init` + `gateway_ui_init`, console. | Call `DSP::process`. |
+| `board_audio` | application | `main/board_audio.c` | `J1` `I2S_NUM_0` pin map and `hw_bypass` wrapper. | Call `bsp_audio_init`. |
+| `audio_task` | application | `main/audio_task.cpp` | Core 0 prio 19 I2S loop, bypass, gate, peak envelope atomics, Core 1 prio 22 `nam_stage_b`. | Call `DSP::process` directly. |
+| `sdcard` | application | `main/sdcard.c` | Thread-safe SDMMC Slot 0 mount/unmount recovery, `sd_worker` probe task, `sd` report. | Run on `audio_task`. |
+| `display_init` | application | `main/hmi/display_init.c` | `EK79007` MIPI-DSI + `GT911` touch registration on `esp_lvgl_adapter`. | Reinitialize `I2C_NUM_1`. |
+| `gateway_ui` | application | `main/hmi/gateway_ui.cpp` | `1024x600` `GATEWAY` HMI shell (24-LED `IN`/`OUT` meters, Bypass toggle, SD badge). | Perform VFS I/O in LVGL timer. |
+| `console` | application | `main/console.cpp` | USB Serial/JTAG REPL (`bypass`, `hw_bypass`, `gain`, `gate`, `stats`, `sd`). | Block `audio_task`. |
+| `model_store` | application | `main/model_store.cpp` | SD/NVS model lifecycle (wired to `.nam` files and HMI in M3). | Call `DSP::process`. |
 
 ## Interaction
 
-- Boot (`M1`): `app_main` initializes NVS, initializes `I2C_NUM_1` via `bsp_i2c_init()`, configures `M144` at `0x33` (TRS mic enabled, headset mic disabled, National TRRS ring ground, logs headphone insertion), opens `ES8388` at `0x10` on `I2S_NUM_0` (`48 kHz`, `64` frames, `2` DMA descriptors = `2.67 ms` per direction, `0 dB` DAC, `24 dB` PGA), starts `audio_task` (Core 0, priority 19) and `nam_stage_b` (Core 1, priority 22) in bypass (`bypass = 1`), and starts the USB Serial/JTAG `nam> ` REPL.
-- At `400 MHz`, one 64-frame period is `533,333` cycles (`1.333 ms`).
-- `bypass 1` copies the stereo 16-bit DMA frame straight from `esp_codec_dev_read` to `esp_codec_dev_write`. `bypass 0` (with no model loaded) runs mono conversion, the noise gate (`-60 dB` default threshold, `6 dB` hysteresis, `30 ms` hold, `120 ms` release), input gain, RISC-V `fcvt.w.s ..., rne` clamping, and dual-mono output packing.
-- `hw_bypass 1` writes `ES8388` registers `0x26 = 0x1B` (`LMIXSEL = 011`, `RMIXSEL = 011` post-PGA input), `0x27 = 0x50`, and `0x2A = 0x50` (analog mixer `0 dB`, DAC muted) over I2C from console context to isolate codec/jack hardware from the `I2S_NUM_0` jumper bus. `hw_bypass 0` restores `0x26 = 0x00`, `0x27 = 0x90`, and `0x2A = 0x90` (DAC only, `0 dB`). Source: Everest ES8388 Datasheet Section 6.3.16–6.3.20.
+- Boot (`M2`): `app_main` initializes NVS, `bsp_i2c_init()`, `audio_module` (`0x33`), and `board_audio` (`0x10` `ES8388` on `I2S_NUM_0`), starts `audio_task` (Core 0, prio 19) and `nam_stage_b` (Core 1, prio 22) in `bypass = 1`, starts `sd_worker` (Core 0, prio 3) to probe `/sdcard`, initializes the `1024x600` MIPI-DSI display + `GT911` touch (`LVGL` worker on Core 1, prio 5, stack in PSRAM), builds the `GATEWAY` HMI shell, and starts the `nam>` USB Serial/JTAG REPL.
+- Peak Metering: `audio_task` computes integer block maxima on `input` and `output` per 64-frame period with exponential decay (`0.982` per block) and publishes `uint32_t` float bit patterns via relaxed atomics. `audio_task_copy_stats` converts to dBFS (`-100..0 dB`) off the real-time path.
+- HMI Synchronization: A 30 Hz `lv_timer` reads `audio_task_copy_stats` and `sdcard_get_cached_status` without blocking on VFS or I2C. Touching `BYPASS` updates `audio_task_set_bypass`; typing `bypass 0|1` on `nam>` updates the touchscreen button on the next timer tick. Touching the `SD` badge wakes `sd_worker` to mount/scan `/sdcard`.
 
 ```mermaid
 flowchart LR
-    guitar[TRS Guitar In] --> m144_es8388["M144 ES8388 (0x10)"]
-    m144_stm32["M144 STM32G030 (0x33)"] -.->|"I2C1 GPIO7/8"| p4_i2c[bsp_i2c_init]
-    m144_es8388 -.->|"I2C1 GPIO7/8"| p4_i2c
-    m144_es8388 <-->|"I2S0 GPIO21/22/23/32/33"| codecDev[esp_codec_dev]
-    codecDev <-->|"64-frame PCM"| audioTask["audio_task (Core 0)"]
-    audioTask --> m144_es8388
-    m144_es8388 --> phones[TRRS Stereo Headphones]
-    console["USB Serial/JTAG REPL"] -.->|"atomics: bypass, gain, gate"| audioTask
+    guitar[TRS Guitar In] --> es8388["M144 ES8388 (0x10)"]
+    es8388 <-->|"I2S0 64f @ 48kHz"| audioTask["audio_task (Core 0, prio 19)"]
+    audioTask --> es8388
+    es8388 --> phones[TRRS Stereo Headphones]
+
+    sdSlot["SDMMC Slot 0 (/sdcard)"] <--> sdWorker["sd_worker (Core 0, prio 3)"]
+    gt911["GT911 Touch (I2C1 GPIO7/8)"] --> lvglTask["Gateway LVGL v9 HMI (Core 1, prio 5)"]
+    lvglTask -->|"MIPI-DSI DMA2D"| lcd["7-inch 1024x600 LCD"]
+    audioTask -.->|"Atomics: in/out peak, blocks"| lvglTask
+    lvglTask -.->|"Atomic: bypass"| audioTask
+    sdWorker -.->|"Cached SD status"| lvglTask
+    console["USB Serial/JTAG REPL"] -.->|"sd, bypass, hw_bypass, stats"| audioTask
 ```
 
 ## Real-time rules
 
-Inside the 64-frame audio path: no heap allocation, no I2C transactions, no logging, no SD card access. Every 1.333 ms period executes one `esp_codec_dev_read` and one `esp_codec_dev_write`.
+Inside the 64-frame audio path: no heap allocation, no I2C transactions, no logging, no SD card access, no LVGL lock acquisition, and no `log10f`. `LVGL` (`prio 5`) and `sd_worker` (`prio 3`) run strictly below `audio_task` (`prio 19`) and `nam_stage_b` (`prio 22`).

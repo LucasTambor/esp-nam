@@ -55,6 +55,10 @@ static std::atomic<uint32_t> s_cycles_max{0};
 static std::atomic<uint32_t> s_stage_a_mean{0};
 static std::atomic<uint32_t> s_stage_b_mean{0};
 static std::atomic<uint32_t> s_output_nam{0};
+static std::atomic<uint32_t> s_in_peak_bits{0};
+static std::atomic<uint32_t> s_out_peak_bits{0};
+static float s_in_peak_env = 0.0f;
+static float s_out_peak_env = 0.0f;
 
 static uint64_t s_wall_origin = 0;
 static uint32_t s_idle0_origin = 0;
@@ -83,6 +87,28 @@ static uint32_t float_to_bits(float value)
     uint32_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
+}
+
+static float linear_to_dbfs(float peak)
+{
+    if (peak <= 1.0e-5f) {
+        return -100.0f;
+    }
+    const float db = 20.0f * log10f(peak);
+    return db < -100.0f ? -100.0f : (db > 0.0f ? 0.0f : db);
+}
+
+static float block_left_peak(const int16_t *pcm)
+{
+    int32_t max_abs = 0;
+    for (int i = 0; i < kFrames; i++) {
+        const int32_t s = pcm[i * 2];
+        const int32_t a = s < 0 ? -s : s;
+        if (a > max_abs) {
+            max_abs = a;
+        }
+    }
+    return static_cast<float>(max_abs) * (1.0f / 32768.0f);
 }
 
 static int busy_pct(uint32_t idle_now, uint32_t idle_origin, uint64_t wall_now)
@@ -237,6 +263,8 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->budget_cycles = s_budget;
     out->input_gain_db = bits_to_float(s_gain_db_bits.load(std::memory_order_relaxed));
     out->output_gain_db = s_output_gain_db;
+    out->input_peak_db = linear_to_dbfs(bits_to_float(s_in_peak_bits.load(std::memory_order_relaxed)));
+    out->output_peak_db = linear_to_dbfs(bits_to_float(s_out_peak_bits.load(std::memory_order_relaxed)));
     out->gate_threshold_db = bits_to_float(s_gate_threshold_bits.load(std::memory_order_relaxed));
     out->gate_release_ms = bits_to_float(s_gate_release_ms_bits.load(std::memory_order_relaxed));
     out->gate_enabled = static_cast<int>(s_gate_enabled.load(std::memory_order_relaxed));
@@ -369,6 +397,16 @@ static void audio_task(void *arg)
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
         }
+
+        constexpr float kPeakDecay = 0.982f;
+        const float in_blk = block_left_peak(input);
+        const float out_blk = block_left_peak(output);
+        const float in_decayed = s_in_peak_env * kPeakDecay;
+        const float out_decayed = s_out_peak_env * kPeakDecay;
+        s_in_peak_env = in_blk > in_decayed ? in_blk : in_decayed;
+        s_out_peak_env = out_blk > out_decayed ? out_blk : out_decayed;
+        s_in_peak_bits.store(float_to_bits(s_in_peak_env), std::memory_order_relaxed);
+        s_out_peak_bits.store(float_to_bits(s_out_peak_env), std::memory_order_relaxed);
 
         s_blocks.fetch_add(1, std::memory_order_relaxed);
         s_output_nam.store(nam_ready ? 1u : 0u, std::memory_order_relaxed);

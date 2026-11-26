@@ -24,6 +24,8 @@ typedef struct {
     int dma_desc_num;
     int dac_volume;
     float adc_gain_db;
+    uint32_t i2c_speed_hz;
+    bool low_drive_strength;
 } es8388_audio_config_t;
 
 esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_handle_t *out);

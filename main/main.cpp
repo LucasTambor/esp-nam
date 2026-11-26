@@ -6,8 +6,11 @@
 #include "console.h"
 #include "esp_codec_dev.h"
 #include "esp_log.h"
+#include "hmi/display_init.h"
+#include "hmi/gateway_ui.h"
 #include "namb.h"
 #include "nvs_flash.h"
+#include "sdcard.h"
 #include "version.h"
 
 static const char *TAG = "esp-nam";
@@ -24,7 +27,7 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_err);
 
-    ESP_ERROR_CHECK(bsp_i2c_init());
+    ESP_ERROR_CHECK(board_audio_init_i2c());
     ESP_ERROR_CHECK(audio_module_init(bsp_i2c_get_handle()));
     ESP_ERROR_CHECK(audio_module_set_mic_enabled(true));
     ESP_ERROR_CHECK(audio_module_set_headset_mic_enabled(false));
@@ -52,7 +55,16 @@ extern "C" void app_main(void)
 
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_bypass(1);
+
+    sdcard_init();
+
+    lv_display_t *disp = display_init();
+    if (disp != nullptr) {
+        gateway_ui_init(disp);
+    }
+
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG, "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, stats.", i2s_ms);
+    ESP_LOGI(TAG, "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, stats, sd.",
+             i2s_ms);
     console_start();
 }

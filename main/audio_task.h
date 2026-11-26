@@ -18,6 +18,8 @@ struct audio_task_stats {
     uint32_t stage_b_cycles;
     float input_gain_db;
     float output_gain_db;
+    float input_peak_db;
+    float output_peak_db;
     float gate_threshold_db;
     float gate_release_ms;
     int gate_enabled;

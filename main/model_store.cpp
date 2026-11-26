@@ -11,6 +11,7 @@
 #include "namb.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdcard.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -33,7 +34,6 @@ static constexpr size_t kNameMax = 63;
 static std::unique_ptr<nam::DSP> s_live;
 static float s_gain_db = 0.0f;
 static char s_name[kNameMax + 1] = "none";
-static bool s_mounted = false;
 static SemaphoreHandle_t s_load_lock = nullptr;
 
 struct LoadLock {
@@ -93,17 +93,7 @@ static void remember(const char *name, float gain_db)
 
 static bool mount_card(void)
 {
-    if (s_mounted) {
-        return true;
-    }
-    const esp_err_t err = bsp_sdcard_mount();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
-        return false;
-    }
-    s_mounted = true;
-    ESP_LOGI(TAG, "SD mounted at %s.", BSP_SD_MOUNT_POINT);
-    return true;
+    return sdcard_mount() == ESP_OK;
 }
 
 static std::vector<uint8_t> read_file_bytes(const char *path)

@@ -4,6 +4,22 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-26 — `12.288 MHz` I2S `MCLK` couples NACK errors onto external `ES8388` I2C
+
+- Symptom: Connecting `I2S0_MCLK` (`J1` Pin 7 `GPIO23` -> `M144` Pin 22) caused `E (...) I2C_If: Fail to read/write to dev 20` during `esp_codec_dev_open` and intermittent `ESP_FAIL` on runtime `hw_bypass` commands, while disconnecting `MCLK` eliminated all I2C errors.
+- Root cause: Four factors compounded across the external DuPont harness: (1) `bsp_i2c_init()` in `esp32_p4_function_ev_board_noglib` omits `.glitch_ignore_cnt`, leaving the `I2C1` hardware digital glitch filter disabled (`0`); (2) `I2S0` output pads defaulted to `GPIO_DRIVE_CAP_2` (`20 mA`, ~18 ohm, zero series resistor), causing `12.288 MHz` transmission-line ringing at `ES8388` QFN-28 Pin 1 (`MCLK`, adjacent to Pin 28 `SDA` and Pin 27 `SCL`) and `J1` Pin 7 (adjacent to `J1` Pin 5 `SCL`); (3) `esp_codec_dev`'s default `audio_codec_ctrl_i2c` runs at `100 kHz` with zero retries; and (4) `es8388_audio_open` initialized `I2S0` before programming `ES8388`'s initial 32 registers.
+- Fix: Enable the 7-cycle (`175 ns` at `40 MHz` XTAL) hardware glitch filter on `I2C1` via `i2c_ll_master_set_filter` + `i2c_ll_update` in `board_audio_init_i2c()`; set `GPIO_DRIVE_CAP_0` (`5 mA`, ~75-85 ohm source termination) on `mclk`, `bclk`, `ws`, and `dout` before enabling `I2S0`; program `ES8388` initial registers before starting `I2S0`; and replace `audio_codec_new_i2c_ctrl` (plus `audio_module` I2C writes/reads) with `50 kHz` SCL timing, 4-attempt bounded retries (`1.5 ms` backoff), and a `3 ms` `STM32G030` post-write settle delay.
+- Files: `main/board_audio.h`, `main/board_audio.c`, `main/main.cpp`, `main/CMakeLists.txt`, `components/es8388_audio/include/es8388_audio.h`, `components/es8388_audio/es8388_audio.c`, `components/audio_module/audio_module.c`, `README.md`, `ARCHITECTURE.md`
+- Validation: pass. Boot with `MCLK` connected logs `ES8388 open` and `1024x600 MIPI-DSI + GT911 touch active`, and repeated `hw_bypass 0`/`1` commands succeed with zero I2C errors.
+
+### 2026-11-26 — `SW_CPU_RESET` faults at `0x4ff67580` inside `prvInitialiseNewTask`
+
+- Symptom: On `rst:0xc (SW_CPU_RESET)` when USB-JTAG OCD was not attached, Core 0 panicked with `Store access fault` (`MCAUSE = 7`, `MTVAL = 0x4ff67580`) inside ROM `_vfiprintf_r` / `memset` called from `prvInitialiseNewTask` (`tasks.c:1044`) while initializing `main_task`.
+- Root cause: In ESP-IDF `v6.2-dev` `components/esp_hw_support/port/esp32p4/cpu_region_protect.c:125`, `esp_cpu_configure_region_protection_rev_v3()` omits `PMP_ENTRY_CFG_RESET(4..9)` before `PMP_ENTRY_SET_CACHED_AND_UNCACHED` in the `CONFIG_ESP_SYSTEM_MEMPROT=y` non-OCD branch, OR-ing bits onto bootloader PMP entries and leaving part of internal DRAM read-only.
+- Fix: Set `# CONFIG_ESP_SYSTEM_MEMPROT is not set` (and replace deprecated `CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY` with `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y`) in `sdkconfig.defaults`.
+- Files: `sdkconfig.defaults`
+- Validation: pass. Clean reconfigure, flash, and reset boot to `nam>` without `Store access fault`.
+
 ### 2026-11-26 — Headless P4 BSP build fails on `esp_lcd_types.h`
 
 - Symptom: `idf.py build` for `esp32p4` failed in `main/board_audio.c` and `main/main.cpp` with `fatal error: esp_lcd_types.h: No such file or directory` from `managed_components/espressif__esp32_p4_function_ev_board_noglib/include/bsp/display.h`.

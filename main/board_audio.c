@@ -3,6 +3,12 @@
 #include "bsp/esp-bsp.h"
 #include "es8388_audio.h"
 #include "es8388_codec.h"
+#include "hal/i2c_ll.h"
+
+/* Maximum 3-bit hardware glitch filter (7 * 25 ns = 175 ns at 40 MHz XTAL).
+ * bsp_i2c_init() leaves glitch_ignore_cnt = 0, allowing 12.288 MHz MCLK crosstalk spikes through. */
+#define BOARD_I2C_GLITCH_FILTER_CNT 7
+#define BOARD_AUDIO_I2C_SPEED_HZ    50000U
 
 /* External M5Stack Module Audio (M144, Switch S1 = Config B) wired to J1 header.
  * Uses I2S_NUM_0; onboard ES8311 (I2S_NUM_1, GPIO9..13) and PA (GPIO53) stay idle. */
@@ -13,6 +19,18 @@ static const i2s_std_gpio_config_t s_pins = {
     .dout = GPIO_NUM_32, /* J1 Pin 26 -> M144 M-Bus Pin 23 (I2S_OUT / DSDIN) */
     .din = GPIO_NUM_33,  /* J1 Pin 29 -> M144 M-Bus Pin 26 (I2S_IN / ASDOUT) */
 };
+
+esp_err_t board_audio_init_i2c(void)
+{
+    const esp_err_t err = bsp_i2c_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    i2c_dev_t *hw = I2C_LL_GET_HW(BSP_I2C_NUM);
+    i2c_ll_master_set_filter(hw, BOARD_I2C_GLITCH_FILTER_CNT);
+    i2c_ll_update(hw);
+    return ESP_OK;
+}
 
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
 {
@@ -29,6 +47,8 @@ esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
         .dma_desc_num = BOARD_AUDIO_DMA_DESC,
         .dac_volume = 100,
         .adc_gain_db = 24.0f,
+        .i2c_speed_hz = BOARD_AUDIO_I2C_SPEED_HZ,
+        .low_drive_strength = true,
     };
     return es8388_audio_open(&cfg, out);
 }

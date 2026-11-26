@@ -1,10 +1,19 @@
 #include "es8388_audio.h"
 
+#include "audio_codec_ctrl_if.h"
 #include "es8388_codec.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
+
+#include <string.h>
 
 static const char *TAG = "es8388_audio";
+
+#define ES8388_I2C_DEFAULT_HZ  50000U
+#define ES8388_I2C_TIMEOUT_MS  100
+#define ES8388_I2C_MAX_RETRIES 4
+#define ES8388_I2C_RETRY_US    1500
 
 /* ES8388 datasheet Section 6.3.16 - 6.3.20 (output mixer routing). */
 #define ES8388_REG_DACCONTROL16 0x26
@@ -19,8 +28,145 @@ static const char *TAG = "es8388_audio";
 /* LD2LO/RD2RO = 1 (enable DAC), LI2LO/RI2RO = 0 (mute analog in), gain = 010 (0 dB). */
 #define ES8388_MIXER_DAC_0DB    0x90
 
+typedef struct {
+    audio_codec_ctrl_if_t base;
+    i2c_master_dev_handle_t dev_handle;
+    uint8_t addr_8bit;
+    bool is_open;
+} hardened_i2c_ctrl_t;
+
+static hardened_i2c_ctrl_t s_i2c_ctrl;
 static const audio_codec_ctrl_if_t *s_ctrl_if = NULL;
 static bool s_hw_bypass = false;
+
+static int ctrl_open(const audio_codec_ctrl_if_t *ctrl, void *cfg, int cfg_size)
+{
+    (void)ctrl;
+    (void)cfg;
+    (void)cfg_size;
+    return ESP_CODEC_DEV_OK;
+}
+
+static bool ctrl_is_open(const audio_codec_ctrl_if_t *ctrl)
+{
+    const hardened_i2c_ctrl_t *c = (const hardened_i2c_ctrl_t *)ctrl;
+    return c != NULL && c->is_open;
+}
+
+static int ctrl_read_reg(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data, int data_len)
+{
+    const hardened_i2c_ctrl_t *c = (const hardened_i2c_ctrl_t *)ctrl;
+    if (c == NULL || !c->is_open || data == NULL || reg_len <= 0 || reg_len > 2 || data_len <= 0) {
+        return ESP_CODEC_DEV_INVALID_ARG;
+    }
+
+    uint8_t reg_buf[2] = {0};
+    if (reg_len == 2) {
+        reg_buf[0] = (uint8_t)((reg >> 8) & 0xFF);
+        reg_buf[1] = (uint8_t)(reg & 0xFF);
+    } else {
+        reg_buf[0] = (uint8_t)(reg & 0xFF);
+    }
+
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < ES8388_I2C_MAX_RETRIES; ++attempt) {
+        err = i2c_master_transmit_receive(c->dev_handle, reg_buf, (size_t)reg_len, (uint8_t *)data,
+                                          (size_t)data_len, ES8388_I2C_TIMEOUT_MS);
+        if (err == ESP_OK) {
+            return ESP_CODEC_DEV_OK;
+        }
+        esp_rom_delay_us(ES8388_I2C_RETRY_US);
+    }
+
+    ESP_LOGE(TAG, "I2C read reg 0x%02x on dev 0x%02x failed after %d tries: %s", reg, c->addr_8bit,
+             ES8388_I2C_MAX_RETRIES, esp_err_to_name(err));
+    return ESP_CODEC_DEV_READ_FAIL;
+}
+
+static int ctrl_write_reg(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data, int data_len)
+{
+    const hardened_i2c_ctrl_t *c = (const hardened_i2c_ctrl_t *)ctrl;
+    const int total_len = reg_len + data_len;
+    if (c == NULL || !c->is_open || data == NULL || reg_len <= 0 || reg_len > 2 || data_len <= 0 || total_len > 4) {
+        return ESP_CODEC_DEV_INVALID_ARG;
+    }
+
+    uint8_t write_buf[4] = {0};
+    int idx = 0;
+    if (reg_len == 2) {
+        write_buf[idx++] = (uint8_t)((reg >> 8) & 0xFF);
+        write_buf[idx++] = (uint8_t)(reg & 0xFF);
+    } else {
+        write_buf[idx++] = (uint8_t)(reg & 0xFF);
+    }
+    memcpy(&write_buf[idx], data, (size_t)data_len);
+
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < ES8388_I2C_MAX_RETRIES; ++attempt) {
+        err = i2c_master_transmit(c->dev_handle, write_buf, (size_t)total_len, ES8388_I2C_TIMEOUT_MS);
+        if (err == ESP_OK) {
+            return ESP_CODEC_DEV_OK;
+        }
+        esp_rom_delay_us(ES8388_I2C_RETRY_US);
+    }
+
+    ESP_LOGE(TAG, "I2C write reg 0x%02x on dev 0x%02x failed after %d tries: %s", reg, c->addr_8bit,
+             ES8388_I2C_MAX_RETRIES, esp_err_to_name(err));
+    return ESP_CODEC_DEV_WRITE_FAIL;
+}
+
+static int ctrl_close(const audio_codec_ctrl_if_t *ctrl)
+{
+    hardened_i2c_ctrl_t *c = (hardened_i2c_ctrl_t *)ctrl;
+    if (c == NULL) {
+        return ESP_CODEC_DEV_INVALID_ARG;
+    }
+    if (c->dev_handle != NULL) {
+        i2c_master_bus_rm_device(c->dev_handle);
+        c->dev_handle = NULL;
+    }
+    c->is_open = false;
+    return ESP_CODEC_DEV_OK;
+}
+
+static const audio_codec_ctrl_if_t *open_hardened_i2c_ctrl(const es8388_audio_config_t *cfg)
+{
+    if (s_i2c_ctrl.is_open && s_i2c_ctrl.dev_handle != NULL) {
+        i2c_master_bus_rm_device(s_i2c_ctrl.dev_handle);
+        s_i2c_ctrl.dev_handle = NULL;
+        s_i2c_ctrl.is_open = false;
+    }
+
+    const uint32_t speed_hz = cfg->i2c_speed_hz > 0 ? cfg->i2c_speed_hz : ES8388_I2C_DEFAULT_HZ;
+    const i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = (uint16_t)(cfg->codec_i2c_addr_8bit >> 1),
+        .scl_speed_hz = speed_hz,
+    };
+    if (i2c_master_bus_add_device(cfg->i2c_bus, &dev_cfg, &s_i2c_ctrl.dev_handle) != ESP_OK) {
+        return NULL;
+    }
+
+    s_i2c_ctrl.base.open = ctrl_open;
+    s_i2c_ctrl.base.is_open = ctrl_is_open;
+    s_i2c_ctrl.base.read_reg = ctrl_read_reg;
+    s_i2c_ctrl.base.write_reg = ctrl_write_reg;
+    s_i2c_ctrl.base.close = ctrl_close;
+    s_i2c_ctrl.addr_8bit = cfg->codec_i2c_addr_8bit;
+    s_i2c_ctrl.is_open = true;
+    return &s_i2c_ctrl.base;
+}
+
+static void apply_low_drive_strength(const i2s_std_gpio_config_t *pins)
+{
+    const gpio_num_t out_pins[4] = {pins->mclk, pins->bclk, pins->ws, pins->dout};
+    for (size_t i = 0; i < 4; ++i) {
+        if (out_pins[i] >= 0) {
+            /* 5 mA (~75-85 ohm) source-terminates jumper wires and damps 12.288 MHz MCLK ringing. */
+            (void)gpio_set_drive_capability(out_pins[i], GPIO_DRIVE_CAP_0);
+        }
+    }
+}
 
 static esp_err_t write_codec_reg(uint8_t reg, uint8_t val)
 {
@@ -37,6 +183,24 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
     }
     if (cfg->sample_rate_hz == 0 || cfg->block_frames <= 0 || cfg->channels <= 0 || cfg->dma_desc_num <= 0) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Program ES8388 initial register map before starting 12.288 MHz MCLK. */
+    const audio_codec_ctrl_if_t *ctrl_if = open_hardened_i2c_ctrl(cfg);
+    if (ctrl_if == NULL) {
+        return ESP_FAIL;
+    }
+
+    es8388_codec_cfg_t codec_cfg = {
+        .ctrl_if = ctrl_if,
+        .gpio_if = NULL,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
+        .master_mode = false,
+        .pa_pin = -1,
+    };
+    const audio_codec_if_t *codec_if = es8388_codec_new(&codec_cfg);
+    if (codec_if == NULL) {
+        return ESP_FAIL;
     }
 
     i2s_chan_handle_t tx = NULL;
@@ -62,6 +226,9 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
     if (err != ESP_OK) {
         return err;
     }
+    if (cfg->low_drive_strength) {
+        apply_low_drive_strength(&cfg->pins);
+    }
 
     audio_codec_i2s_cfg_t i2s_cfg = {
         .port = cfg->i2s_port,
@@ -70,28 +237,6 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
     };
     const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
     if (data_if == NULL) {
-        return ESP_FAIL;
-    }
-
-    audio_codec_i2c_cfg_t i2c_cfg = {
-        .port = cfg->i2c_port,
-        .addr = cfg->codec_i2c_addr_8bit,
-        .bus_handle = cfg->i2c_bus,
-    };
-    const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    if (ctrl_if == NULL) {
-        return ESP_FAIL;
-    }
-
-    es8388_codec_cfg_t codec_cfg = {
-        .ctrl_if = ctrl_if,
-        .gpio_if = NULL,
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH,
-        .master_mode = false,
-        .pa_pin = -1,
-    };
-    const audio_codec_if_t *codec_if = es8388_codec_new(&codec_cfg);
-    if (codec_if == NULL) {
         return ESP_FAIL;
     }
 
