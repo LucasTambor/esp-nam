@@ -24,6 +24,10 @@ struct audio_task_stats {
     uint32_t overflows;
     float input_gain_db;
     float output_gain_db;
+    float gate_threshold_db;
+    float gate_release_ms;
+    int gate_enabled;
+    int gate_open;
     int bypass;
     int output_nam;
     int cpu0_busy_pct;
@@ -33,6 +37,8 @@ struct audio_task_stats {
 void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_gain_db);
 void audio_task_set_input_gain_db(float db);
 void audio_task_set_bypass(int bypass);
+/* Threshold is the open level. Close sits 6 dB lower. Release is the gain slew. */
+void audio_task_set_gate(int enabled, float threshold_db, float release_ms);
 void audio_task_copy_stats(audio_task_stats *out);
 
 /* Stop submitting NAM jobs and wait until both stages are outside the engine.

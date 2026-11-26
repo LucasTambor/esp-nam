@@ -2,11 +2,11 @@
 
 ## Purpose
 
-ESP-IDF firmware that runs Neural Amp Modeler on an M5Stack CoreS3 with the Audio Module (ES8388). The live chain is mono guitar in, processed audio out, at 48 kHz in blocks of 64 frames. A2-Full captures run on the ESP32-S3 block-floating-point engine. Other `.namb` architectures stay on the float DSP. Models load from microSD. End-to-end acoustic latency target is `<= 5.0 ms`.
+ESP-IDF firmware that runs Neural Amp Modeler on an M5Stack CoreS3 with the Audio Module (ES8388). The live chain is mono guitar in, a noise gate, NAM, then output normalization, at 48 kHz in blocks of 64 frames. A2-Full captures run on the ESP32-S3 block-floating-point engine. Other `.namb` architectures stay on the float DSP. Models load from microSD. End-to-end acoustic latency target is `<= 5.0 ms`.
 
 ## Non-goals
 
-Headless UI. No noise gate, tone stack, or cabinet IR. No embedded model blobs. No `.nam` JSON parsing in firmware. The chain is input gain, NAM, output normalization. A `.namb` file in the card root is the only model source. The selection is stored in NVS and restored on boot. No model means bypass.
+Headless UI. No tone stack or cabinet IR. A hard noise gate runs ahead of NAM so the idle floor does not drive the model. No embedded model blobs. No `.nam` JSON parsing in firmware. The chain is gate, input gain, NAM, output normalization. A `.namb` file in the card root is the only model source. The selection is stored in NVS and restored on boot. No model means bypass.
 
 ## Hardware
 
@@ -74,7 +74,7 @@ Submodules under `third_party/` stay unmodified except the authorized 2-line v0.
 | `main` | application | `main/` | Boot, Config B pins, tasks, console, model store. | DSP math. `DSP::process`. |
 | `model_store` | application | `main/model_store` | SD `.namb` + NVS `nam/model`. A2 files become the S3 engine. Others use `nam::get_dsp_namb`. | Call `DSP::process`. |
 | `board_audio` | application | `main/board_audio` | Config B pins into `es8388_audio_open`. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task` | Core 0 I2S plus layers 0..8. Core 1 layers 9..22 and the head. | Implement chain math. |
+| `audio_task` | application | `main/audio_task` | Core 0 I2S, noise gate, layers 0..8. Core 1 layers 9..22 and the head. | Call `DSP::process`. |
 | `console` | application | `main/console` | Core 0 USB REPL. | Block the audio task. |
 
 ## Interaction
@@ -82,6 +82,7 @@ Submodules under `third_party/` stay unmodified except the authorized 2-line v0.
 - Boot: `app_main` calls `nvs_flash_init`, `bsp_i2c_init`, `audio_module`, `board_audio`, then starts `audio_task` (Core 0, priority 19) and `nam_stage_b` (Core 1, priority 22). The idle-task watchdog mask is 0 while audio runs. The chain starts in bypass. The console starts, then `model_store_prepare` mounts the card and loads NVS key `nam/model`. A load mutex keeps a console `model` command from overlapping that load.
 - `models` lists `*.namb` in the card root. `model <file.namb>` holds both stages, then either installs the S3 engine or the float DSP, and writes NVS. `model none` clears NVS and sets bypass. The S3 engine object stays allocated so the next A2 load reuses its SRAM.
 - An 8-channel A2 `.namb` (12,146 weights) converts into the engine's 48,616-byte image. A 3-channel A2 `.namb` (1,871 weights) is zero-padded to 8 channels. The first load runs `prepare_tuned` (96 trials, peak target 0.001) and writes `/sdcard/<file>.namb.s3cache` (49,748 bytes). The next load uses that cache when the model bytes match. A non-A2 file uses `get_dsp_namb`.
+- Noise gate, default on: opens at `-60 dB`, closes `6 dB` lower, holds `30 ms`, releases in `120 ms`. `gate <dB> [release_ms]` sets it. `gate off` passes the input straight through. Bypass stays an ungated copy.
 - Two-stage period, split layer 9: Core 0 reads 64 frames, runs layers 0..8 on scratch `k`, and writes the finished block. Core 1 runs layers 9..22 and the head on scratch `k-1`. Layer 8 waits until Core 1 has finished reading layer 9's ring. The first block after a load or bypass is dry. A late Core 1 block copies the input and increments `missed`.
 - Latency at `BOARD_AUDIO_DMA_DESC = 2`: one pipeline hop `1.333 ms` + I2S `2.67 ms` + ES8388 group delay `0.60 ms` = `4.60 ms`.
 - Measured on CoreS3 at 240 MHz, `deluxe_full.namb`, cache reload: Stage A mean `234,214` cycles (`0.976 ms`), Stage B mean `253,813` cycles (`1.058 ms`), `missed 0`, `overflows 0`, `output_nam 1`. `deluxe_nano.namb` tuned in `21.8 s`, peak `0.000017`. `deluxe_full.namb` tuned in `23.0 s`, peak `0.000018`. Cache install of the full model was `430 ms` (`I (2340)` cache hit to `I (2770)` model ready). SRAM arena `0x3FCC0000..0x3FCE8000` is reserved. After placement, internal free was `66,488` bytes. No ring was in RTC fast memory.
@@ -102,7 +103,7 @@ flowchart LR
     audioTask -->|"notify previous block"| stageB[nam_stage_b Core1]
     stageB -->|"layers 9..22 plus head"| namS3
     codec --> phones[Headphones]
-    console[console] -.->|"atomics: gain bypass"| audioTask
+    console[console] -.->|"atomics: gain gate bypass"| audioTask
     console -.->|"model command"| modelStore
 ```
 
@@ -138,4 +139,4 @@ A non-A2 file still uses `nam::get_dsp_namb(data, size)`. Firmware does not pars
 
 The selection is the filename string in NVS namespace `nam`, key `model`. Converted assets live in workspace `models/` (gitignored) for SD copy. The board writes `<file>.namb.s3cache` beside the source file.
 
-The S3 block and the float block both take the left int16 sample, apply input gain, and write the same mono sample to both outputs. Output gain is `-18 - loudness` when the file has loudness, otherwise `0 dB`. Float models go through `nam_amp_process`. A2 models go through `A2FullS3Native::begin_block`, `process_layers`, and `finish_block`.
+The S3 block and the float block both take the left int16 sample, run the noise gate, apply input gain, and write the same mono sample to both outputs. Output gain is `-18 - loudness` when the file has loudness, otherwise `0 dB`. Float models go through `nam_amp_process`. A2 models go through `A2FullS3Native::begin_block`, `process_layers`, and `finish_block`.

@@ -13,6 +13,7 @@
 #include "nam_amp.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 static const char *TAG = "audio_task";
@@ -36,6 +37,18 @@ static std::atomic<uint32_t> s_gain_bits{0x3f800000u}; /* 1.0f */
 static std::atomic<uint32_t> s_gain_db_bits{0};
 static std::atomic<uint32_t> s_output_gain_bits{0x3f800000u};
 static std::atomic<uint32_t> s_bypass{0};
+static std::atomic<uint32_t> s_gate_enabled{1};
+static std::atomic<uint32_t> s_gate_open_bits{0};
+static std::atomic<uint32_t> s_gate_close_bits{0};
+static std::atomic<uint32_t> s_gate_release_bits{0};
+static std::atomic<int> s_gate_hold_samples{1440};
+static std::atomic<uint32_t> s_gate_threshold_bits{0};
+static std::atomic<uint32_t> s_gate_release_ms_bits{0};
+static std::atomic<uint32_t> s_gate_is_open{0};
+static float s_gate_envelope = 0.0f;
+static float s_gate_gain = 1.0f;
+static int s_gate_hold = 0;
+static bool s_gate_open = false;
 
 static std::atomic<uint32_t> s_blocks{0};
 static std::atomic<uint32_t> s_nam_blocks{0};
@@ -122,6 +135,52 @@ static int16_t clamp_i16(float sample)
     return static_cast<int16_t>(scaled);
 }
 
+/* Envelope gate. Open threshold, 6 dB hysteresis, 30 ms hold, release-pole gain slew.
+ * State stays on Core 0. A closed gate keeps the idle floor out of the model. */
+static void gate_apply(float *samples, int count)
+{
+    if (s_gate_enabled.load(std::memory_order_relaxed) == 0) {
+        s_gate_is_open.store(1, std::memory_order_relaxed);
+        return;
+    }
+    constexpr float kAttackPole = 0.9f;
+    const float open_level = bits_to_float(s_gate_open_bits.load(std::memory_order_relaxed));
+    const float close_level = bits_to_float(s_gate_close_bits.load(std::memory_order_relaxed));
+    const float release_pole = bits_to_float(s_gate_release_bits.load(std::memory_order_relaxed));
+    const int hold_samples = s_gate_hold_samples.load(std::memory_order_relaxed);
+    float envelope = s_gate_envelope;
+    float gain = s_gate_gain;
+    int hold = s_gate_hold;
+    bool is_open = s_gate_open;
+    for (int i = 0; i < count; i++) {
+        const float magnitude = fabsf(samples[i]);
+        envelope = magnitude > envelope ? magnitude + kAttackPole * (envelope - magnitude)
+                                        : magnitude + release_pole * (envelope - magnitude);
+        if (is_open) {
+            if (envelope < close_level) {
+                if (hold > 0) {
+                    --hold;
+                } else {
+                    is_open = false;
+                }
+            } else {
+                hold = hold_samples;
+            }
+        } else if (envelope > open_level) {
+            is_open = true;
+            hold = hold_samples;
+        }
+        const float target = is_open ? 1.0f : 0.0f;
+        gain = target + release_pole * (gain - target);
+        samples[i] *= gain;
+    }
+    s_gate_envelope = envelope;
+    s_gate_gain = gain;
+    s_gate_hold = hold;
+    s_gate_open = is_open;
+    s_gate_is_open.store(is_open ? 1u : 0u, std::memory_order_relaxed);
+}
+
 static void pack_mono(const float *samples, int16_t *pcm)
 {
     for (int i = 0; i < kFrames; i++) {
@@ -153,6 +212,22 @@ void audio_task_set_bypass(int bypass)
     s_bypass.store(bypass ? 1u : 0u, std::memory_order_relaxed);
 }
 
+void audio_task_set_gate(int enabled, float threshold_db, float release_ms)
+{
+    const float open_level = powf(10.0f, threshold_db * (1.0f / 20.0f));
+    const float close_level = powf(10.0f, (threshold_db - 6.0f) * (1.0f / 20.0f));
+    const float samples = fmaxf(release_ms, 0.01f) * 0.001f * static_cast<float>(BOARD_AUDIO_SAMPLE_RATE_HZ);
+    const float release_pole = expf(-1.0f / samples);
+    s_gate_open_bits.store(float_to_bits(open_level), std::memory_order_relaxed);
+    s_gate_close_bits.store(float_to_bits(close_level), std::memory_order_relaxed);
+    s_gate_release_bits.store(float_to_bits(release_pole), std::memory_order_relaxed);
+    s_gate_hold_samples.store(static_cast<int>(0.030f * static_cast<float>(BOARD_AUDIO_SAMPLE_RATE_HZ)),
+                              std::memory_order_relaxed);
+    s_gate_threshold_bits.store(float_to_bits(threshold_db), std::memory_order_relaxed);
+    s_gate_release_ms_bits.store(float_to_bits(release_ms), std::memory_order_relaxed);
+    s_gate_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
+}
+
 void audio_task_copy_stats(audio_task_stats *out)
 {
     if (out == nullptr) {
@@ -171,6 +246,10 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->overflows = s_overflows.load(std::memory_order_relaxed);
     out->input_gain_db = bits_to_float(s_gain_db_bits.load(std::memory_order_relaxed));
     out->output_gain_db = s_output_gain_db;
+    out->gate_threshold_db = bits_to_float(s_gate_threshold_bits.load(std::memory_order_relaxed));
+    out->gate_release_ms = bits_to_float(s_gate_release_ms_bits.load(std::memory_order_relaxed));
+    out->gate_enabled = static_cast<int>(s_gate_enabled.load(std::memory_order_relaxed));
+    out->gate_open = static_cast<int>(s_gate_is_open.load(std::memory_order_relaxed));
     out->bypass = static_cast<int>(s_bypass.load(std::memory_order_relaxed));
     out->output_nam = static_cast<int>(s_output_nam.load(std::memory_order_relaxed));
 
@@ -284,8 +363,14 @@ static void audio_task(void *arg)
             }
 
             const uint32_t start = esp_cpu_get_cycle_count();
+            const bool gated = s_gate_enabled.load(std::memory_order_relaxed) != 0;
             for (int i = 0; i < kFrames; i++) {
                 s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
+            }
+            if (gated) {
+                gate_apply(s_stage_in, kFrames);
+            } else {
+                s_gate_is_open.store(1, std::memory_order_relaxed);
             }
             engine->begin_block(s_stage_in, kFrames, s_scratch[s_phase],
                                 bits_to_float(s_gain_bits.load(std::memory_order_relaxed)));
@@ -307,10 +392,15 @@ static void audio_task(void *arg)
                     memcpy(output, s_tx_ready, sizeof(output));
                     nam_ready = true;
                     s_nam_played.fetch_add(1, std::memory_order_relaxed);
+                } else if (gated) {
+                    pack_mono(s_stage_in, output);
+                    s_missed.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     memcpy(output, input, sizeof(output));
                     s_missed.fetch_add(1, std::memory_order_relaxed);
                 }
+            } else if (gated) {
+                pack_mono(s_stage_in, output);
             } else {
                 memcpy(output, input, sizeof(output));
             }
@@ -327,7 +417,17 @@ static void audio_task(void *arg)
             s_stage_a_busy.store(0, std::memory_order_release);
         } else if (run_fallback) {
             s_stage_a_busy.store(1, std::memory_order_release);
-            memcpy(s_job_in, input, sizeof(input));
+            const bool gated = s_gate_enabled.load(std::memory_order_relaxed) != 0;
+            if (gated) {
+                for (int i = 0; i < kFrames; i++) {
+                    s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
+                }
+                gate_apply(s_stage_in, kFrames);
+                pack_mono(s_stage_in, s_job_in);
+            } else {
+                s_gate_is_open.store(1, std::memory_order_relaxed);
+                memcpy(s_job_in, input, sizeof(input));
+            }
             s_stage_b_done.store(0, std::memory_order_relaxed);
             s_fallback_job.store(1, std::memory_order_release);
             s_stage_b_busy.store(1, std::memory_order_release);
@@ -337,6 +437,9 @@ static void audio_task(void *arg)
                 memcpy(output, s_job_out, sizeof(output));
                 nam_ready = true;
                 s_nam_played.fetch_add(1, std::memory_order_relaxed);
+            } else if (gated) {
+                pack_mono(s_stage_in, output);
+                s_missed.fetch_add(1, std::memory_order_relaxed);
             } else {
                 memcpy(output, input, sizeof(output));
                 s_missed.fetch_add(1, std::memory_order_relaxed);
@@ -351,6 +454,7 @@ static void audio_task(void *arg)
             s_primed.store(0, std::memory_order_release);
             s_stage_a_busy.store(0, std::memory_order_release);
         } else {
+            s_gate_is_open.store(1, std::memory_order_relaxed);
             s_primed.store(0, std::memory_order_release);
             memcpy(output, input, sizeof(output));
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
@@ -388,6 +492,7 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_ga
     s_budget = static_cast<uint32_t>((static_cast<uint64_t>(cpu_hz) * kFrames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
     audio_task_set_input_gain_db(0.0f);
     audio_task_set_bypass(0);
+    audio_task_set_gate(1, -60.0f, 120.0f);
     silence_idle_watchdog();
 
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

@@ -53,6 +53,53 @@ static int cmd_bypass(int argc, char **argv)
     return 0;
 }
 
+static int cmd_gate(int argc, char **argv)
+{
+    audio_task_stats stats = {};
+    audio_task_copy_stats(&stats);
+    if (argc == 1) {
+        if (stats.gate_enabled == 0) {
+            printf("gate off\n");
+        } else {
+            printf("gate %.1f dB release %.0f ms open %d\n", stats.gate_threshold_db, stats.gate_release_ms,
+                   stats.gate_open);
+        }
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "off") == 0) {
+        audio_task_set_gate(0, stats.gate_threshold_db, stats.gate_release_ms);
+        printf("gate off\n");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "on") == 0) {
+        audio_task_set_gate(1, stats.gate_threshold_db, stats.gate_release_ms);
+        printf("gate %.1f dB release %.0f ms\n", stats.gate_threshold_db, stats.gate_release_ms);
+        return 0;
+    }
+    if (argc != 2 && argc != 3) {
+        printf("gate <dB> [release_ms] | on | off\n");
+        return 1;
+    }
+    char *end = nullptr;
+    const float db = strtof(argv[1], &end);
+    if (end == argv[1] || db < -80.0f || db > -20.0f) {
+        printf("gate threshold is -80 to -20 dB\n");
+        return 1;
+    }
+    float release = stats.gate_release_ms;
+    if (argc == 3) {
+        end = nullptr;
+        release = strtof(argv[2], &end);
+        if (end == argv[2] || release < 20.0f || release > 500.0f) {
+            printf("gate release is 20 to 500 ms\n");
+            return 1;
+        }
+    }
+    audio_task_set_gate(1, db, release);
+    printf("gate %.1f dB release %.0f ms\n", db, release);
+    return 0;
+}
+
 static int cmd_stats(int argc, char **argv)
 {
     (void)argc;
@@ -91,6 +138,10 @@ static int cmd_stats(int argc, char **argv)
     printf("cpu0_busy_pct %d\n", stats.cpu0_busy_pct);
     printf("cpu1_busy_pct %d\n", stats.cpu1_busy_pct);
     printf("gain_db %.1f\n", stats.input_gain_db);
+    printf("gate_enabled %d\n", stats.gate_enabled);
+    printf("gate_db %.1f\n", stats.gate_threshold_db);
+    printf("gate_release_ms %.0f\n", stats.gate_release_ms);
+    printf("gate_open %d\n", stats.gate_open);
     printf("output_db %.2f\n", stats.output_gain_db);
     printf("bypass %d\n", stats.bypass);
     printf("output_nam %d\n", stats.output_nam);
@@ -153,6 +204,15 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t gate = {
+        .command = "gate",
+        .help = "Input noise gate ahead of NAM. Threshold -80 to -20 dB",
+        .hint = "<dB> [release_ms] | on | off",
+        .func = cmd_gate,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     const esp_console_cmd_t stats = {
         .command = "stats",
         .help = "Blocks, missed deadlines, CPU, latency",
@@ -181,6 +241,7 @@ void console_start(void)
         .context = nullptr,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
     ESP_ERROR_CHECK(esp_console_cmd_register(&models));
