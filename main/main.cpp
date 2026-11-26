@@ -49,8 +49,7 @@ extern "C" void app_main(void)
     audio_task_set_bypass(1);
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     ESP_LOGI(TAG,
-             "Live chain running. I2S latency %d ms. Same-period NAM with 1100 us deadline. Commands: gain, bypass, "
-             "stats, models, model.",
+             "Live chain running. I2S latency %d ms. Two-stage S3 NAM. Commands: gain, bypass, stats, models, model.",
              i2s_ms);
     console_start();
     model_store_prepare();
