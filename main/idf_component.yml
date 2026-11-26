@@ -1,6 +1,4 @@
 dependencies:
-  idf: ">=5.4"
-  # esp_codec_dev is not pinned here. m5stack_core_s3 4.1.0 requires ~1.5,
-  # which excludes ^1.6.2. The solver rejects both constraints together.
-  espressif/m5stack_core_s3: "^4.1.0"
+  idf: ">=5.5.3"
+  espressif/esp32_p4_function_ev_board_noglib: "5.2.*"
   espressif/esp-dsp: "^1.8.2"

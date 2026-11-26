@@ -27,9 +27,12 @@ static inline int16_t clamp_i16_fpu(float sample)
     } else if (sample < -1.0f) {
         sample = -1.0f;
     }
-    /* Xtensa FPU round to nearest; avoid libm lrintf longcall. */
-    int scaled;
-    asm volatile("round.s %0, %1, 0" : "=a"(scaled) : "f"(sample * 32767.0f));
+    int scaled = 0;
+#if defined(__riscv) && defined(__riscv_flen)
+    asm volatile("fcvt.w.s %0, %1, rne" : "=r"(scaled) : "f"(sample * 32767.0f));
+#else
+    scaled = static_cast<int>(lrintf(sample * 32767.0f));
+#endif
     if (scaled > 32767) {
         scaled = 32767;
     } else if (scaled < -32768) {
@@ -52,7 +55,7 @@ IRAM_ATTR int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *outp
     for (int i = 0; i < frames; i++) {
         scaled[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
     }
-    if (dsps_mulc_f32_ae32(scaled, in_block, frames, input_gain_lin, 1, 1) != 0) {
+    if (dsps_mulc_f32(scaled, in_block, frames, input_gain_lin, 1, 1) != 0) {
         for (int i = 0; i < frames; i++) {
             in_block[i] = scaled[i] * input_gain_lin;
         }
@@ -65,7 +68,7 @@ IRAM_ATTR int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *outp
     dsp.process(&in_ptr, &out_ptr, frames);
     *cycles = esp_cpu_get_cycle_count() - start;
 
-    if (dsps_mulc_f32_ae32(out_block, scaled, frames, output_gain_lin, 1, 1) != 0) {
+    if (dsps_mulc_f32(out_block, scaled, frames, output_gain_lin, 1, 1) != 0) {
         for (int i = 0; i < frames; i++) {
             scaled[i] = out_block[i] * output_gain_lin;
         }

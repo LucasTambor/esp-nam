@@ -3,6 +3,8 @@
 #include "esp_codec_dev.h"
 #include "esp_err.h"
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +19,8 @@ extern "C" {
 #define BOARD_AUDIO_DMA_DESC 2
 
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out);
+esp_err_t board_audio_set_hw_bypass(bool enabled);
+bool board_audio_get_hw_bypass(void);
 
 #ifdef __cplusplus
 }

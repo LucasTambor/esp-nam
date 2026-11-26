@@ -5,11 +5,6 @@
 
 #include <stdint.h>
 
-namespace nam_bfp
-{
-class A2FullS3Native;
-}
-
 struct audio_task_stats {
     uint32_t blocks;
     uint32_t nam_blocks;
@@ -21,7 +16,6 @@ struct audio_task_stats {
     uint32_t budget_cycles;
     uint32_t stage_a_cycles;
     uint32_t stage_b_cycles;
-    uint32_t overflows;
     float input_gain_db;
     float output_gain_db;
     float gate_threshold_db;
@@ -45,10 +39,5 @@ void audio_task_copy_stats(audio_task_stats *out);
  * The DAC keeps the input copy. Returns false if that wait exceeds 2 s. */
 bool audio_task_hold_nam(void);
 
-/* Publish a float-DSP model. Clears the S3 engine pointer. Call only after a successful hold,
- * or before audio_task_start. */
+/* Publish a float-DSP model. Call only after a successful hold, or before audio_task_start. */
 void audio_task_release_nam(nam::DSP *dsp, float output_gain_db);
-
-/* Publish the persistent S3 engine. Clears the float-DSP pointer. Call only after a successful hold,
- * or before audio_task_start. */
-void audio_task_release_native(nam_bfp::A2FullS3Native *engine, float output_gain_db);

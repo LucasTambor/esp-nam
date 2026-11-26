@@ -6,6 +6,8 @@
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,6 +27,11 @@ typedef struct {
 } es8388_audio_config_t;
 
 esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_handle_t *out);
+
+/* Toggle ES8388 internal post-PGA analog mixer loopback (DACCONTROL16/17/20).
+ * Call from control/console context only, never from the real-time audio loop. */
+esp_err_t es8388_audio_set_hw_bypass(bool enabled);
+bool es8388_audio_get_hw_bypass(void);
 
 #ifdef __cplusplus
 }

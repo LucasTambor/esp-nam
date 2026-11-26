@@ -1,3 +1,5 @@
+#include "console.h"
+
 #include "audio_task.h"
 #include "board_audio.h"
 #include "model_store.h"
@@ -5,6 +7,7 @@
 #include "esp_console.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_private/esp_clk.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +53,26 @@ static int cmd_bypass(int argc, char **argv)
     const int bypass = argv[1][0] == '1';
     audio_task_set_bypass(bypass);
     printf("bypass %d\n", bypass);
+    return 0;
+}
+
+static int cmd_hw_bypass(int argc, char **argv)
+{
+    if (argc == 1) {
+        printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
+        return 0;
+    }
+    if (argc != 2 || (argv[1][0] != '0' && argv[1][0] != '1') || argv[1][1] != '\0') {
+        printf("hw_bypass <0|1>\n");
+        return 1;
+    }
+    const bool enable = argv[1][0] == '1';
+    const esp_err_t err = board_audio_set_hw_bypass(enable);
+    if (err != ESP_OK) {
+        printf("hw_bypass failed: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("hw_bypass %d\n", enable ? 1 : 0);
     return 0;
 }
 
@@ -106,19 +129,19 @@ static int cmd_stats(int argc, char **argv)
     (void)argv;
     audio_task_stats stats = {};
     audio_task_copy_stats(&stats);
-    const uint32_t cpu_hz = 240000000;
+    const uint32_t cpu_hz = static_cast<uint32_t>(esp_clk_cpu_freq());
     const double process_ms =
-        stats.cycles_mean == 0 ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
+        (stats.cycles_mean == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    /* Two-stage NAM adds one 64-frame hop on top of the I2S DMA depth. */
     const double i2s_latency_ms = BOARD_AUDIO_DMA_DESC * block_ms;
     constexpr double kCodecGroupDelayMs = 0.60;
     const double pipeline_ms = stats.output_nam != 0 ? block_ms : 0.0;
     const double total_latency_ms = i2s_latency_ms + kCodecGroupDelayMs + pipeline_ms;
     const double stage_a_ms =
-        stats.stage_a_cycles == 0 ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
+        (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
     const double stage_b_ms =
-        stats.stage_b_cycles == 0 ? 0.0 : (static_cast<double>(stats.stage_b_cycles) * 1000.0) / cpu_hz;
+        (stats.stage_b_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_b_cycles) * 1000.0) / cpu_hz;
+    printf("cpu_hz %lu\n", static_cast<unsigned long>(cpu_hz));
     printf("blocks %lu\n", static_cast<unsigned long>(stats.blocks));
     printf("nam_blocks %lu\n", static_cast<unsigned long>(stats.nam_blocks));
     printf("nam_played %lu\n", static_cast<unsigned long>(stats.nam_played));
@@ -130,7 +153,6 @@ static int cmd_stats(int argc, char **argv)
     printf("stage_b_cycles %lu\n", static_cast<unsigned long>(stats.stage_b_cycles));
     printf("stage_a_ms %.3f\n", stage_a_ms);
     printf("stage_b_ms %.3f\n", stage_b_ms);
-    printf("overflows %lu\n", static_cast<unsigned long>(stats.overflows));
     printf("budget_cycles %lu\n", static_cast<unsigned long>(stats.budget_cycles));
     printf("process_ms %.2f\n", process_ms);
     printf("i2s_latency_ms %.2f\n", i2s_latency_ms);
@@ -144,44 +166,10 @@ static int cmd_stats(int argc, char **argv)
     printf("gate_open %d\n", stats.gate_open);
     printf("output_db %.2f\n", stats.output_gain_db);
     printf("bypass %d\n", stats.bypass);
+    printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
     printf("model %s\n", model_store_name());
     return 0;
-}
-
-static int cmd_models(int argc, char **argv)
-{
-    (void)argc;
-    (void)argv;
-    return model_store_list();
-}
-
-static int cmd_model(int argc, char **argv)
-{
-    if (argc == 1) {
-        printf("model %s\n", model_store_name());
-        return 0;
-    }
-    /* The console splits on spaces. A card name may contain spaces, so the
-     * remaining arguments are one filename. */
-    char name[64];
-    size_t used = 0;
-    name[0] = '\0';
-    for (int i = 1; i < argc; i++) {
-        const size_t part = strlen(argv[i]);
-        const size_t gap = i > 1 ? 1 : 0;
-        if (used + gap + part >= sizeof(name)) {
-            printf("model name too long\n");
-            return 1;
-        }
-        if (gap != 0) {
-            name[used++] = ' ';
-        }
-        memcpy(name + used, argv[i], part);
-        used += part;
-        name[used] = '\0';
-    }
-    return model_store_load(name);
 }
 
 void console_start(void)
@@ -197,9 +185,18 @@ void console_start(void)
     };
     const esp_console_cmd_t bypass = {
         .command = "bypass",
-        .help = "1 copies the input to the output",
+        .help = "1 copies I2S RX to I2S TX on the CPU",
         .hint = "<0|1>",
         .func = cmd_bypass,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    const esp_console_cmd_t hw_bypass = {
+        .command = "hw_bypass",
+        .help = "1 routes ES8388 post-PGA analog input directly to output mixer",
+        .hint = "<0|1>",
+        .func = cmd_hw_bypass,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
@@ -222,35 +219,15 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
-    const esp_console_cmd_t models = {
-        .command = "models",
-        .help = "List .namb files in the card root",
-        .hint = nullptr,
-        .func = cmd_models,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
-    const esp_console_cmd_t model = {
-        .command = "model",
-        .help = "Load a .namb file, or none for bypass",
-        .hint = "<file.namb|none>",
-        .func = cmd_model,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&models));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&model));
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "nam> ";
-    /* Model load and S3 tuning run on this task. The tuner workspace is in PSRAM. */
     repl_config.task_stack_size = 16384;
     repl_config.task_priority = 2;
     repl_config.task_core_id = 0;

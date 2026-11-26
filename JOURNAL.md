@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-26 — Headless P4 BSP build fails on `esp_lcd_types.h`
+
+- Symptom: `idf.py build` for `esp32p4` failed in `main/board_audio.c` and `main/main.cpp` with `fatal error: esp_lcd_types.h: No such file or directory` from `managed_components/espressif__esp32_p4_function_ev_board_noglib/include/bsp/display.h`.
+- Root cause: `espressif/esp32_p4_function_ev_board_noglib` 5.2.3 lists `esp_lcd` under `PRIV_REQUIRES`, while its public header `bsp/esp-bsp.h` includes `bsp/display.h` -> `esp_lcd_types.h`. `main/CMakeLists.txt` declares an explicit `REQUIRES` list, so `esp_lcd` headers were not propagated.
+- Fix: Add `esp_lcd` to `REQUIRES` in `main/CMakeLists.txt`.
+- Files: `main/CMakeLists.txt`
+- Validation: `idf.py build` succeeded and produced `build/esp-nam.bin` (`0x153ff0` bytes) for `esp32p4`.
+
 ### 2026-11-24 — Two model loads tuned at once
 
 - Symptom: Boot logged `tuning deluxe_nano.namb`, then a console `model deluxe_full.namb` logged a second `tuning` 0.5 s later. Both calls share the tuner worker and the SRAM arena.

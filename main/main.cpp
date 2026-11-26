@@ -2,11 +2,10 @@
 #include "audio_module.h"
 #include "audio_task.h"
 #include "board_audio.h"
-#include "bsp/m5stack_core_s3.h"
+#include "bsp/esp-bsp.h"
 #include "console.h"
 #include "esp_codec_dev.h"
 #include "esp_log.h"
-#include "model_store.h"
 #include "namb.h"
 #include "nvs_flash.h"
 #include "version.h"
@@ -15,10 +14,16 @@ static const char *TAG = "esp-nam";
 
 extern "C" void app_main(void)
 {
-    ESP_LOGI(TAG, "NAM core %d.%d.%d", NEURAL_AMP_MODELER_DSP_VERSION_MAJOR,
+    ESP_LOGI(TAG, "NAM core %d.%d.%d (ESP32-P4)", NEURAL_AMP_MODELER_DSP_VERSION_MAJOR,
              NEURAL_AMP_MODELER_DSP_VERSION_MINOR, NEURAL_AMP_MODELER_DSP_VERSION_PATCH);
 
-    ESP_ERROR_CHECK(nvs_flash_init());
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+
     ESP_ERROR_CHECK(bsp_i2c_init());
     ESP_ERROR_CHECK(audio_module_init(bsp_i2c_get_handle()));
     ESP_ERROR_CHECK(audio_module_set_mic_enabled(true));
@@ -44,13 +49,10 @@ extern "C" void app_main(void)
     /* LSTM cells read this flag. The default path calls libm tanhf per sample. */
     nam::activations::Activation::enable_fast_tanh();
     nam::namb_init();
-    /* Task stacks come from internal RAM. A stored model is loaded after they exist. */
+
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_bypass(1);
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    ESP_LOGI(TAG,
-             "Live chain running. I2S latency %d ms. Two-stage S3 NAM. Commands: gain, bypass, stats, models, model.",
-             i2s_ms);
+    ESP_LOGI(TAG, "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, stats.", i2s_ms);
     console_start();
-    model_store_prepare();
 }

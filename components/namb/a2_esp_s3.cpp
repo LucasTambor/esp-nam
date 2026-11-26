@@ -153,7 +153,7 @@ private:
     template <int KernelSize>
     void _layer_forward_k(Layer &L, const float *cond, int num_frames, int begin, int end);
 
-    void _layer_forward_3ch(Layer &L, const float *cond, int num_frames, int begin, int end);
+    [[maybe_unused]] void _layer_forward_3ch(Layer &L, const float *cond, int num_frames, int begin, int end);
     void _head_forward(float *output, int num_frames);
     void _head_forward_range(float *output, int num_frames, int begin, int end);
 };
@@ -514,8 +514,8 @@ IRAM_ATTR void A2EspS3Model<Channels>::_head_forward_range(float *output, int nu
                             &_head_history.ptr[static_cast<size_t>(col) * Channels],
                             Channels * sizeof(float));
             }
-            if (dsps_dotprod_f32_aes3(_head_w_packed.data(), gather, &y,
-                                      static_cast<int>(dot_len)) != ESP_OK) {
+            if (dsps_dotprod_f32(_head_w_packed.data(), gather, &y,
+                                 static_cast<int>(dot_len)) != ESP_OK) {
                 y = _head_b;
                 for (int k = 0; k < kHeadKernelSize; k++) {
                     const int col = col_of(f, k);

@@ -6,6 +6,30 @@
 
 static const char *TAG = "es8388_audio";
 
+/* ES8388 datasheet Section 6.3.16 - 6.3.20 (output mixer routing). */
+#define ES8388_REG_DACCONTROL16 0x26
+#define ES8388_REG_DACCONTROL17 0x27
+#define ES8388_REG_DACCONTROL20 0x2A
+
+/* LMIXSEL[5:3] = 011 (left post-PGA), RMIXSEL[2:0] = 011 (right post-PGA). */
+#define ES8388_MIXSEL_POST_PGA  0x1B
+#define ES8388_MIXSEL_LIN1_RIN1 0x00
+/* LD2LO/RD2RO = 0 (mute DAC), LI2LO/RI2RO = 1 (enable analog in), gain = 010 (0 dB). */
+#define ES8388_MIXER_ANALOG_0DB 0x50
+/* LD2LO/RD2RO = 1 (enable DAC), LI2LO/RI2RO = 0 (mute analog in), gain = 010 (0 dB). */
+#define ES8388_MIXER_DAC_0DB    0x90
+
+static const audio_codec_ctrl_if_t *s_ctrl_if = NULL;
+static bool s_hw_bypass = false;
+
+static esp_err_t write_codec_reg(uint8_t reg, uint8_t val)
+{
+    if (s_ctrl_if == NULL || s_ctrl_if->write_reg == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return s_ctrl_if->write_reg(s_ctrl_if, reg, 1, &val, 1) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_handle_t *out)
 {
     if (cfg == NULL || out == NULL || cfg->i2c_bus == NULL) {
@@ -97,9 +121,38 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
         return ESP_FAIL;
     }
 
+    s_ctrl_if = ctrl_if;
+    s_hw_bypass = false;
+
     const int dma_ms = (cfg->dma_desc_num * cfg->block_frames * 1000) / (int)cfg->sample_rate_hz;
     ESP_LOGI(TAG, "ES8388 open. 16-bit stereo. MCLK 256 fs. DAC vol %d. PGA %.1f dB. DMA %d ms per direction.",
              cfg->dac_volume, cfg->adc_gain_db, dma_ms);
     *out = dev;
     return ESP_OK;
+}
+
+esp_err_t es8388_audio_set_hw_bypass(bool enabled)
+{
+    const uint8_t mixsel = enabled ? ES8388_MIXSEL_POST_PGA : ES8388_MIXSEL_LIN1_RIN1;
+    const uint8_t mixer = enabled ? ES8388_MIXER_ANALOG_0DB : ES8388_MIXER_DAC_0DB;
+
+    esp_err_t err = write_codec_reg(ES8388_REG_DACCONTROL16, mixsel);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = write_codec_reg(ES8388_REG_DACCONTROL17, mixer);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = write_codec_reg(ES8388_REG_DACCONTROL20, mixer);
+    if (err != ESP_OK) {
+        return err;
+    }
+    s_hw_bypass = enabled;
+    return ESP_OK;
+}
+
+bool es8388_audio_get_hw_bypass(void)
+{
+    return s_hw_bypass;
 }
