@@ -1,7 +1,7 @@
 #pragma once
 
-#include "dsp.h"
 #include "esp_codec_dev.h"
+#include "nam_riscv.h"
 #include "sdkconfig.h"
 
 #ifdef CONFIG_ESP_NAM_CAB_IR
@@ -51,7 +51,7 @@ struct audio_task_stats {
     int usb_out_vol;
 };
 
-void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db);
+void audio_task_start(esp_codec_dev_handle_t dev, nam_riscv_model_t *dsp, float model_norm_db);
 void audio_task_set_input_gain_db(float db);
 void audio_task_set_output_trim_db(float db);
 void audio_task_set_bypass(int bypass);
@@ -74,7 +74,7 @@ void audio_task_copy_stats(audio_task_stats *out);
 bool audio_task_hold_nam(void);
 
 /* Publish a DSP model with its loudness normalization gain (dB). */
-void audio_task_release_nam(nam::DSP *dsp, float model_norm_db);
+void audio_task_release_nam(nam_riscv_model_t *dsp, float model_norm_db);
 
 #ifdef CONFIG_ESP_NAM_CAB_IR
 /* Atomically swap the active Cabinet IR while holding the audio engine. Returns previous pointer for freeing. */

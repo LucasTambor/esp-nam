@@ -45,7 +45,7 @@ typedef struct {
 /* Set initial slimmable size (0.0..1.0) before model_store_init() restores NVS model. */
 void model_store_set_initial_slim(float slim_value);
 
-/* Run boot-time nam_p4_self_test(), start background worker, and queue NVS restore (`nam/model`). */
+/* Run boot-time nam_riscv_self_test(), start background worker, and queue NVS restore (`nam/model`). */
 void model_store_init(void);
 
 /* Fast non-blocking snapshot of current model state and metadata for HMI/CLI. */

@@ -1,16 +1,15 @@
 # ESP-NAM
 
-Standalone real-time [Neural Amp Modeler](https://www.neuralampmodeler.com/) (`NAM Core`) guitar amplifier, cabinet impulse response (`IR`) convolver, and three-band tone stack running on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `400 MHz` dual-core RISC-V, `32 MB` `250 MHz` Hex PSRAM) with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` stereo codec + `STM32G030F6P6` jack controller), **USB Host UAC 1.0 Audio** (`48 kHz`, `16/24/32-bit` PCM over the onboard `USB 2.0 Type-A` port), and the **7-inch `1024x600` MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
+Standalone real-time [Neural Amp Modeler](https://www.neuralampmodeler.com/) guitar amplifier, cabinet impulse response (`IR`) convolver, and three-band tone stack running on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `400 MHz` dual-core RISC-V, `32 MB` `250 MHz` Hex PSRAM) with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` stereo codec + `STM32G030F6P6` jack controller), **USB Host UAC 1.0 Audio** (`48 kHz`, `16/24/32-bit` PCM over the onboard `USB 2.0 Type-A` port), and the **7-inch `1024x600` MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
 
 Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) at **`3.27 ms` end-to-end hardware latency** on `I2S -> I2S`, with dynamic runtime **`I2S` / `USB`** selection per direction (`IN`, `OUT`) and automatic fallback to `USB` when no `ES8388` codec is connected.
 
-- **Full-size 8-channel NAM A2 models at 48 kHz.** The 23-layer, 8-channel WaveNet (`12,146` weights) executes in `1.01 ms` (`402k` cycles, `9.69x` faster than IEEE `float32`) using hand-written ESP32-P4 128-bit RISC-V PIE (`Xesppie`) vector kernels in internal `L2MEM` SRAM + `IRAM`, split concurrently across both cores with `< 2e-4` RMS error against float `NAM Core`.
+- **Zero-dependency RISC-V PIE (`Xesppie`) NAM engine (`components/nam_riscv`).** Both 8-channel `A2-Full` (`12,146` weights, `1.01 ms` / `402k` cycles) and 3-channel `A2-Lite` (`1,871` weights, `0.37 ms` / `149k` cycles, `57 KiB` `L2MEM`) WaveNet models execute via 128-bit RISC-V PIE (`Xesppie`) SIMD assembly in internal `L2MEM` SRAM + `IRAM` across all `SOC_CPU_HAS_PIE` SoCs, with `< 2e-4` (`8ch`) and `6.7e-5` (`3ch`) RMS error vs IEEE `float32` and **zero** external git submodules (`-865.6 KiB` smaller flash image).
 - **Dynamic `I2S` and `USB Host UAC 1.0` audio routing.** Connect any class-compliant `48 kHz` `16/24/32-bit` USB guitar interface, USB-C headset/DAC dongle, or USB hub to the **USB 2.0 Type-A** port. Route Input and Output independently (`I2S->I2S`, `USB->USB`, `USB->I2S`, `I2S->USB`) live from the touchscreen or `nam>` CLI, or boot standalone with no `M144` codec attached.
-- **Direct `.nam` and `.namb` loading from microSD.** Copy standard `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. First load calibrates per-layer dynamic scales on device and writes a `608`-byte `.p4cache` beside the model so subsequent loads complete in `~0.7 s`.
-- **Multi-architecture `NAM Core` support.** 3-channel `A2-Lite` / `Nano`, `LSTM`, `ConvNet`, and `Linear` captures execute natively in IEEE `float32` via upstream `NeuralAmpModelerCore` (`3ch` `A2-Lite` runs in `0.62 ms` across both cores).
-- **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Loads `16/24/32-bit PCM` and `32-bit float` RIFF/WAVE cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
-- **Complete studio signal chain.** Pre-amp envelope **Noise Gate** + **Input Gain** -> **NAM Amp** -> **Cabinet IR** -> **3-Band `esp_ae_eq` Tone Stack** (`Bass` `100 Hz`, `Middle` `800 Hz`, `Treble` `3.2 kHz`) -> `-18 dBFS` loudness normalization + **Output Trim**, with automatic debounced NVS persistence.
-- **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with cap/halo drag and double-tap reset, 24-segment `IN`/`OUT` peak meters, outer `IN`/`OUT` route toggles with live `FPS` and latency pills, circular-scrolling model/IR selector bars with touch-scrollable `/sdcard` browsers, instant `8ch PIE` / `3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
+- **Direct `.nam` and `.namb` loading from microSD.** Copy standard WaveNet A2 `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. Built-in zero-AST streaming JSON and binary loaders calibrate per-layer scales on device and persist `608`-byte `.p4cache` (`8ch`) and `.lite.p4cache` (`3ch`) files so cached loads complete in `~0.30–0.43 s`.
+- **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Standalone RIFF/WAVE decoder loads `16/24/32-bit PCM` and `32-bit float` cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
+- **Complete studio signal chain.** Pre-amp envelope **Noise Gate** + **Input Gain** -> **NAM-RISCV PIE Amp** -> **Cabinet IR** -> **3-Band `esp_ae_eq` Tone Stack** (`Bass` `100 Hz`, `Middle` `800 Hz`, `Treble` `3.2 kHz`) -> `-18 dBFS` loudness normalization + **Output Trim**, with automatic debounced NVS persistence.
+- **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with cap/halo drag and double-tap reset, 24-segment `IN`/`OUT` peak meters, outer `IN`/`OUT` route toggles with live `FPS` and latency pills, circular-scrolling model/IR selector bars with touch-scrollable `/sdcard` browsers, instant `PIE 8ch FULL` / `PIE 3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
 
 ---
 
@@ -121,7 +120,7 @@ flowchart LR
 - **Header Bar**:
   - **Outer `IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: 1-tap dynamic input and output routing toggles (persisted in NVS), positioned adjacent to the `IN` and `OUT` peak meters. Color-coded blue for `I2S`, green for active streaming `USB` (including `C1`/`C2` channel badge on stereo USB inputs), and amber (`USB --`) while waiting for a USB audio device.
   - **Inner `FPS` & `48k | xx ms` Telemetry Pills**: Display live LVGL rendered frame rate (`FPS: xx`) on the left and live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) on the right, flanking the center `ESP-NAM` title.
-  - **Top-Right Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active engine (`NAM-P4 PIE` vs `NAM Core Float`), `.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
+  - **Top-Right Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active `NAM-RISCV PIE` engine (`3ch` / `8ch`), `.p4cache` / `.lite.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
 - **24-Segment `IN` and `OUT` Peak Meters**: Left and right vertical LED bar meters (`-60.0` to `0.0 dBFS`) with live numeric dBFS readouts updated at `30 Hz`.
 - **Six Rotary Halo Knobs** (drag vertically on the center cap or circularly around the outer halo; **double-tap** any knob cap, halo, or label to reset to default; automatically saved to NVS after `400 ms` idle):
   - **`Input`** (`-20.0` to `+20.0 dB`, `0.5 dB` steps, default `0.0 dB`): Pre-amp input drive.
@@ -137,7 +136,7 @@ flowchart LR
 - **`NAM` Model Selector Bar** (upper footer bar):
   - **Folder Button / Model Name**: Circularly scrolls long capture names and opens a touch-scrollable `/sdcard` browser for `.nam` and `.namb` files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `/sdcard` captures or unload the active model (`nam/model` in NVS).
-  - **Right `P4 PIE 8ch` / `A2 3ch LITE` Pill**: On Tone3000 v0.7 `SlimmableContainer` captures, tap to switch live between 8-channel `NAM-P4 PIE` (`slim 1.0`, default) and 3-channel float `A2-Lite` (`slim 0.0`).
+  - **Right `PIE 8ch FULL` / `PIE 3ch LITE` Pill**: On Tone3000 v0.7 `SlimmableContainer` captures, tap to switch live between 8-channel `NAM-RISCV PIE` (`slim 1.0`, default) and 3-channel `NAM-RISCV PIE` (`slim 0.0`).
 - **`CAB` Impulse Response Selector Bar** (lower footer bar):
   - **Folder Button / `Select IR...` Field**: Circularly scrolls long IR filenames and opens the touch-scrollable `/sdcard` browser for `.wav` cabinet IR files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `.wav` files or unload the active IR (`nam/ir` in NVS).
@@ -146,8 +145,8 @@ flowchart LR
 ### Supported Captures & Cabinet IRs
 
 - **Amp Captures (`.nam` and `.namb`)**:
-  - Standard `.nam` v0.5–v0.7 JSON files (`WaveNet`, `SlimmableContainer`, `LSTM`, `ConvNet`, `Linear`) and `.namb` binary files at `48 kHz`.
-  - Any 23-layer, 8-channel `A2-Full` `WaveNet` (`12,146` weights, standalone or inside a `SlimmableContainer`) is automatically accelerated on `NAM-P4 PIE`. On first load, the board calibrates per-layer scales against the float equations (`~4–5 s`) and saves `<model>.p4cache` (`608` bytes, CRC32-verified) on `/sdcard`. Original `.nam` files are never modified.
+  - WaveNet A2 (`8ch A2-Full` `12,146` weights and `3ch A2-Lite` `1,871` weights) in `.nam` v0.5–v0.7 JSON (`WaveNet` and `SlimmableContainer`) and `.namb` v1 binary format at `48 kHz`.
+  - Both `8ch` and `3ch` models run natively on `NAM-RISCV PIE` (`Xesppie`). On first load, the board calibrates per-layer scales (`~4 s` for `8ch`, `~1.5 s` for `3ch`) and saves `<model>.p4cache` (`8ch`) or `<model>.lite.p4cache` (`3ch`, `608` bytes, CRC32-verified) on `/sdcard`. Original `.nam` files are never modified.
   - If an amp capture already bakes in a speaker cabinet ("full-rig" capture), clear or mute the `CAB` bar (`X` or tap `IR ON` -> `IR MUTED`). Pair "amp-only" / DI captures with a `.wav` Cabinet IR.
 - **Cabinet Impulse Responses (`.wav`)**:
   - Mono or stereo RIFF/WAVE in `16/24/32-bit PCM` or `32-bit IEEE float` (including `WAVE_FORMAT_EXTENSIBLE`).
@@ -166,7 +165,7 @@ Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyA
 | `model` | `[<file.nam\|index\|none>]` | Print active model telemetry, load by filename or `[1..N]` index, or pass `none` to unload. |
 | `irs` | — | Mount `/sdcard` and list sorted `.wav` Cabinet IR files with `[1..N]` indices and sizes. |
 | `ir` | `[<file.wav\|index\|on\|off\|none>]` | Print active IR summary, load by filename or index, A/B toggle `on`/`off`, or `none` to unload. |
-| `slim` | `[lite\|full\|0.0..1.0]` | Query or select `SlimmableContainer` submodel (`full` = `1.0` 8ch `NAM-P4 PIE`, `lite` = `0.0` 3ch float). |
+| `slim` | `[lite\|full\|0.0..1.0]` | Query or select `SlimmableContainer` submodel (`full` = `1.0` `8ch` PIE, `lite` = `0.0` `3ch` PIE). |
 | `gain` | `[<dB>]` | Query or set pre-amp input gain (`-20.0` to `+20.0 dB`, saved in NVS). |
 | `outgain` | `[<dB>]` | Query or set post-EQ output trim (`-20.0` to `+20.0 dB`, saved in NVS). |
 | `gate` | `[<dB> [release_ms] \| on \| off]` | Query or configure input noise gate (`-80.0` to `-20.0 dB` open threshold, `20..500 ms` release). |
@@ -182,11 +181,7 @@ Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyA
 
 ### Requirements
 
-- **ESP-IDF** `>= 5.5.3` (`v6.2-dev` tested) with the `riscv32-esp-elf` toolchain installed.
-- Submodules initialized (`third_party/NeuralAmpModelerCore` and `third_party/nam-binary-loader`):
-  ```bash
-  git submodule update --init --recursive
-  ```
+- **ESP-IDF** `>= 5.5.3` (`v6.2-dev` tested) with the `riscv32-esp-elf` toolchain installed (target SoC must provide `CONFIG_SOC_CPU_HAS_PIE`, e.g. `esp32p4`). Zero external git submodules are required.
 
 ### Build, Flash, and Monitor
 
@@ -208,7 +203,7 @@ main/
   main.cpp              Boot sequence, NVS + M144 + audio + HMI + SD + console startup
   board_audio.{h,c}     J1 I2S_NUM_0 pin map, I2C_NUM_1 175 ns HW glitch filter, hw_bypass
   audio_task.{h,cpp}    Dual-core real-time pipeline (Core 0 prio 19 + Core 1 prio 22), Gate, EQ, Trim
-  model_store.{h,cpp}   Async .nam/.namb loader, NAM-P4 PIE auto-dispatch, .p4cache I/O, NVS nam/model
+  model_store.{h,cpp}   Async .nam/.namb loader, NAM-RISCV PIE 3ch/8ch dispatch, .p4cache/.lite.p4cache I/O, NVS nam/model
   ir_store.{h,cpp}      Async .wav Cabinet IR scanner/loader, self-test, NVS nam/ir
   dsp_settings.{h,c}    Debounced (400 ms) NVS persistence for Gain, Gate, EQ, IR enable, Slim
   sdcard.{h,c}          Mutex-guarded 4-bit SDMMC Slot 0 mount/unmount recovery + sd_worker
@@ -218,20 +213,15 @@ main/
     display_init.{h,c}  EK79007 1024x600 MIPI-DSI TRIPLE_PARTIAL + 100 Hz async GT911 touch poller (0x5D/0x14)
     ui.{h,cpp}          ESP-NAM LVGL v9 interface, I/O route & FPS/latency pills, /sdcard modals, and Telemetry modal
 components/
-  nam/                  Compiles upstream NeuralAmpModelerCore (WHOLE_ARCHIVE ConfigParserRegistry)
-  namb/                 .namb binary loader + dual-core 3-channel A2LiteP4Model in L2MEM/IRAM
-  nam_amp/              Sole caller of virtual nam::DSP::process, prewarm, and -18 dBFS normalization
-  nam_p4/               ESP32-P4 128-bit RISC-V PIE (Xesppie) A2-Full engine, calibrator, p4_a2_kernels.S
-  cab_ir/               .wav loader, esp_ae_rate_cvt resampler, passband normalizer, 1024-tap float FIR
+  nam_riscv/            Standalone RISC-V PIE (Xesppie, SOC_CPU_HAS_PIE) 8ch & 3ch WaveNet A2 engine + .nam/.namb loaders
+  nam_amp/              Sole caller of nam_riscv_process, reset, and -18 dBFS loudness normalization
+  cab_ir/               Standalone .wav loader, esp_ae_rate_cvt resampler, passband normalizer, 1024-tap float FIR
   tone_eq/              3-band post-cabinet biquad equalizer wrapping esp_ae_eq (Q27 32-bit headroom)
   es8388_audio/         Board-agnostic ES8388 + full-duplex I2S driver, 5 mA pad damping, sleeve cancellation
   audio_module/         M5Stack Module Audio STM32G030F6P6 (0x33) mic bias and jack control
   uac_audio/            Taskless OTG_HS UAC 1.0 (48 kHz, 16/24/32-bit) engine, L2MEM SPSC rings, PI resampler
-third_party/
-  NeuralAmpModelerCore/ Upstream MIT C++ DSP library (WaveNet, LSTM, ConvNet, Linear, WAV/JSON parsers)
-  nam-binary-loader/    Upstream MIT .namb binary model format loader
 ARCHITECTURE.md         Signal chain, dual-core pipeline, PIE kernels, memory map, and benchmarks
-JOURNAL.md               chronological engineering log of hardware and firmware root-cause fixes
+JOURNAL.md              Chronological engineering log of hardware and firmware root-cause fixes
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, dual-core scheduling model, `Xesppie` kernel equations, `.p4cache` binary specification, memory map, and silicon benchmarks.
@@ -243,6 +233,4 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, dual-core
 
 ## License & Third-Party Notices
 
-- `third_party/NeuralAmpModelerCore` — MIT License (Steven Atkinson and contributors).
-- `third_party/nam-binary-loader` — MIT License (TONE3000).
 - Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp_lvgl_adapter`, `usb`, `usb_host_uac`, `lvgl`) retain their respective Apache-2.0 / MIT licenses.

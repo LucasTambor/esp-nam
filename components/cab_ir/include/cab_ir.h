@@ -43,7 +43,7 @@ void cab_ir_set_parallel_runner(cab_ir_runner_fn runner);
 /* Run boot-time mathematical self-test of CAB_IR_MAX_TAPS block FIR against double reference. */
 bool cab_ir_self_test(float *out_max_abs_err);
 
-/* Decode a .wav Cabinet IR via NAM/wav.cpp, resample to target_sample_rate_hz via esp_ae_rate_cvt
+/* Decode a .wav Cabinet IR (16/24/32-bit PCM or IEEE float32), resample to target_sample_rate_hz via esp_ae_rate_cvt
  * when needed, normalize guitar passband (120..3200 Hz) to 0 dB, and place up to CAB_IR_MAX_TAPS taps in HP L2MEM. */
 esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, cab_ir_t **out_ir,
                           cab_ir_meta_t *out_meta, char *err_buf, size_t err_buf_len);

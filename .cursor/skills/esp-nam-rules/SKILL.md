@@ -61,15 +61,15 @@ Do not stage `reference/`.
 
 `main/` may include library headers. Libraries do not include `main/` headers.
 
-`components/nam` is the only caller of `nam::DSP::process`, once that component exists. Until then, no application file calls it.
+`components/nam_amp` is the only caller of `nam_riscv_process`. No application file calls `nam_riscv_process` directly.
 
 ## Registry
 
 Search the ESP Component Registry before writing a driver. Read that component's API. Use it when the chip and the pins match. Record a rejection in `ARCHITECTURE.md` when they do not. Do not reimplement a registry driver.
 
-## NAM Core
+## NAM Engine
 
-Prefer the `third_party/NeuralAmpModelerCore` submodule over copied sources. `components/nam` compiles it. Do not put the submodule under `components/`. Do not copy coyopedal kernels. Those are GPLv3.
+`components/nam_riscv` is a standalone, zero-submodule ESP-IDF component targeting PIE-capable RISC-V SoCs (`CONFIG_SOC_CPU_HAS_PIE`, no scalar fallback). Do not add external `NAM Core` or `nam-binary-loader` dependencies. Do not copy coyopedal kernels. Those are GPLv3.
 
 ## Journal
 

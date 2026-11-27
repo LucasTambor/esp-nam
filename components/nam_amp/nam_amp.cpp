@@ -1,16 +1,16 @@
 #include "nam_amp.h"
 
+#include "dsps_mulc.h"
 #include "esp_attr.h"
 #include "esp_cpu.h"
-#include "dsps_mulc.h"
 
 #include <cmath>
 
-float nam_amp_output_gain_db(const nam::DSP &dsp)
+float nam_amp_output_gain_db(const nam_riscv_model_t *dsp)
 {
     float db = 0.0f;
-    if (dsp.HasLoudness()) {
-        db += -18.0f - static_cast<float>(dsp.GetLoudness());
+    if (dsp != nullptr && nam_riscv_has_loudness(dsp)) {
+        db += -18.0f - static_cast<float>(nam_riscv_get_loudness(dsp));
     }
     return db;
 }
@@ -20,33 +20,13 @@ float nam_amp_db_to_linear(float db)
     return powf(10.0f, db / 20.0f);
 }
 
-void nam_amp_prepare(nam::DSP &dsp, double sample_rate_hz, int block_frames, void (*yield_fn)(void))
+void nam_amp_prepare(nam_riscv_model_t *dsp, double sample_rate_hz, int block_frames)
 {
-    const int chunk = (block_frames > 0 && block_frames <= 64) ? block_frames : 64;
-    dsp.SetPrewarmOnReset(false);
-    dsp.Reset(sample_rate_hz, chunk);
-
-    const int total = dsp.GetPrewarmSamples();
-    if (total > 0 && dsp.NumInputChannels() == 1 && dsp.NumOutputChannels() == 1) {
-        alignas(16) NAM_SAMPLE zeros[64] = {};
-        alignas(16) NAM_SAMPLE sink[64] = {};
-        NAM_SAMPLE *in_ptr = zeros;
-        NAM_SAMPLE *out_ptr = sink;
-        int done = 0;
-        int blk = 0;
-        while (done < total) {
-            dsp.process(&in_ptr, &out_ptr, chunk);
-            done += chunk;
-            blk++;
-            if (yield_fn != nullptr && ((blk & 7) == 7)) {
-                yield_fn();
-            }
-        }
-    } else if (total > 0) {
-        dsp.prewarm();
+    if (dsp == nullptr) {
+        return;
     }
-
-    dsp.SetPrewarmOnReset(true);
+    const int chunk = (block_frames > 0 && block_frames <= 64) ? block_frames : 64;
+    nam_riscv_reset(dsp, sample_rate_hz, chunk);
 }
 
 static inline int16_t clamp_i16_fpu(float sample)
@@ -70,15 +50,16 @@ static inline int16_t clamp_i16_fpu(float sample)
     return static_cast<int16_t>(scaled);
 }
 
-IRAM_ATTR int nam_amp_process_mono_f32(nam::DSP &dsp, const float *mono_in, float *mono_out, int frames,
+IRAM_ATTR int nam_amp_process_mono_f32(nam_riscv_model_t *dsp, const float *mono_in, float *mono_out, int frames,
                                        float input_gain_lin, float norm_gain_lin, uint32_t *cycles)
 {
-    if (mono_in == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
+    if (dsp == nullptr || mono_in == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 ||
+        frames > 64) {
         return -1;
     }
 
-    alignas(16) NAM_SAMPLE in_block[64] = {};
-    alignas(16) NAM_SAMPLE out_block[64] = {};
+    alignas(16) float in_block[64] = {};
+    alignas(16) float out_block[64] = {};
 
     if (dsps_mulc_f32(mono_in, in_block, frames, input_gain_lin, 1, 1) != 0) {
         for (int i = 0; i < frames; i++) {
@@ -86,11 +67,8 @@ IRAM_ATTR int nam_amp_process_mono_f32(nam::DSP &dsp, const float *mono_in, floa
         }
     }
 
-    NAM_SAMPLE *in_ptr = in_block;
-    NAM_SAMPLE *out_ptr = out_block;
-
     const uint32_t start = esp_cpu_get_cycle_count();
-    dsp.process(&in_ptr, &out_ptr, frames);
+    nam_riscv_process(dsp, in_block, out_block, frames);
     *cycles = esp_cpu_get_cycle_count() - start;
 
     if (dsps_mulc_f32(out_block, mono_out, frames, norm_gain_lin, 1, 1) != 0) {
@@ -101,10 +79,11 @@ IRAM_ATTR int nam_amp_process_mono_f32(nam::DSP &dsp, const float *mono_in, floa
     return 0;
 }
 
-IRAM_ATTR int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mono_out, int frames,
+IRAM_ATTR int nam_amp_process_f32(nam_riscv_model_t *dsp, const int16_t *input, float *mono_out, int frames,
                                   float input_gain_lin, float norm_gain_lin, uint32_t *cycles)
 {
-    if (input == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
+    if (dsp == nullptr || input == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 ||
+        frames > 64) {
         return -1;
     }
 
@@ -115,15 +94,15 @@ IRAM_ATTR int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mo
     return nam_amp_process_mono_f32(dsp, scaled, mono_out, frames, input_gain_lin, norm_gain_lin, cycles);
 }
 
-IRAM_ATTR int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *output, int frames, float input_gain_lin,
-                              float output_gain_lin, uint32_t *cycles)
+IRAM_ATTR int nam_amp_process(nam_riscv_model_t *dsp, const int16_t *input, int16_t *output, int frames,
+                              float input_gain_lin, float output_gain_lin, uint32_t *cycles)
 {
-    if (input == nullptr || output == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
+    if (dsp == nullptr || input == nullptr || output == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
         return -1;
     }
 
-    alignas(16) NAM_SAMPLE in_block[64] = {};
-    alignas(16) NAM_SAMPLE out_block[64] = {};
+    alignas(16) float in_block[64] = {};
+    alignas(16) float out_block[64] = {};
     alignas(16) float scaled[64];
 
     for (int i = 0; i < frames; i++) {
@@ -135,11 +114,8 @@ IRAM_ATTR int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *outp
         }
     }
 
-    NAM_SAMPLE *in_ptr = in_block;
-    NAM_SAMPLE *out_ptr = out_block;
-
     const uint32_t start = esp_cpu_get_cycle_count();
-    dsp.process(&in_ptr, &out_ptr, frames);
+    nam_riscv_process(dsp, in_block, out_block, frames);
     *cycles = esp_cpu_get_cycle_count() - start;
 
     if (dsps_mulc_f32(out_block, scaled, frames, output_gain_lin, 1, 1) != 0) {

@@ -1320,40 +1320,27 @@ static void update_nam_bar_state(const audio_task_stats &stats)
         const char *rt_state = "BYPASS";
         if (stats.bypass == 0) {
             if (stats.output_nam != 0) {
-                rt_state = info.is_p4_pie ? "LIVE P4 PIE" : "LIVE FLOAT";
+                rt_state = "LIVE RISCV PIE";
             } else {
                 rt_state = "OVER BUDGET (DRY)";
             }
         }
-        if (info.is_p4_pie) {
-            snprintf(detail_buf, sizeof(detail_buf),
-                     "%s  |  8ch %s  |  %s  |  %.2f / 1.33 ms  |  Out %+.1f dB", rt_state,
-                     info.from_p4cache ? "(.p4cache)" : "(cal)", ir_tag, proc_ms, stats.output_gain_db);
-        } else {
-            snprintf(detail_buf, sizeof(detail_buf),
-                     "%s  |  %s %dch  |  %s  |  %.2f / 1.33 ms  |  Out %+.1f dB", rt_state,
-                     info.architecture, info.channels, ir_tag, proc_ms, stats.output_gain_db);
-        }
+        const char *cache_lbl =
+            info.from_p4cache ? (info.channels == 3 ? "(.lite.p4cache)" : "(.p4cache)") : "(cal)";
+        snprintf(detail_buf, sizeof(detail_buf), "%s  |  %dch %s  |  %s  |  %.2f / 1.33 ms  |  Out %+.1f dB",
+                 rt_state, info.channels, cache_lbl, ir_tag, proc_ms, stats.output_gain_db);
         if (info.is_slimmable) {
-            if (info.is_p4_pie) {
-                snprintf(arch_buf, sizeof(arch_buf), "P4 PIE 8ch");
-                snprintf(loud_buf, sizeof(loud_buf), "TAP LITE");
+            if (info.channels == 3) {
+                snprintf(arch_buf, sizeof(arch_buf), "PIE 3ch LITE");
+                snprintf(loud_buf, sizeof(loud_buf), "TAP 8ch FULL");
             } else {
-                snprintf(arch_buf, sizeof(arch_buf), "A2 %dch LITE", info.channels);
-                snprintf(loud_buf, sizeof(loud_buf), "TAP FULL");
+                snprintf(arch_buf, sizeof(arch_buf), "PIE 8ch FULL");
+                snprintf(loud_buf, sizeof(loud_buf), "TAP 3ch LITE");
             }
             meta_border_hex = 0x2EA8FF;
         } else {
-            if (info.is_p4_pie) {
-                snprintf(arch_buf, sizeof(arch_buf), "P4 PIE 8ch");
-                snprintf(loud_buf, sizeof(loud_buf), "RMS %.4f", info.rms_error);
-            } else if (info.channels > 0) {
-                snprintf(arch_buf, sizeof(arch_buf), "%.9s %d", info.architecture, info.channels);
-                snprintf(loud_buf, sizeof(loud_buf), "%.1f dB", info.loudness_db);
-            } else {
-                snprintf(arch_buf, sizeof(arch_buf), "%.13s", info.architecture);
-                snprintf(loud_buf, sizeof(loud_buf), "%.1f dB", info.loudness_db);
-            }
+            snprintf(arch_buf, sizeof(arch_buf), "PIE %dch", info.channels);
+            snprintf(loud_buf, sizeof(loud_buf), "RMS %.4f", info.rms_error);
         }
         border_hex = (stats.bypass == 0 && stats.output_nam == 0 && stats.nam_blocks > 0) ? 0xE6A23C : 0x2EA8FF;
         text_hex = 0xF2F6FA;
@@ -1543,15 +1530,15 @@ static void update_settings_modal_text(const audio_task_stats &stats)
     snprintf(usb_tx_line, sizeof(usb_tx_line), "Disabled (CONFIG_ESP_NAM_USB_AUDIO=n)");
 #endif
 
-    char cal_line[128];
+    char cal_line[140];
     if (info.loading) {
         snprintf(cal_line, sizeof(cal_line), "Status: %s", info.loading_stage);
-    } else if (info.loaded && info.is_p4_pie) {
-        snprintf(cal_line, sizeof(cal_line), "Calibration: %s   |   RMS Error vs Float: %.6f (< 0.001000)",
-                 info.from_p4cache ? ".p4cache HIT" : "Freshly Calibrated", info.rms_error);
     } else if (info.loaded) {
-        snprintf(cal_line, sizeof(cal_line), "Precision: IEEE 754 Float32   |   Slim Mode: %.2f (%d ch)",
-                 info.slim_value, info.channels);
+        const char *hit_s =
+            info.from_p4cache ? (info.channels == 3 ? ".lite.p4cache HIT" : ".p4cache HIT") : "Freshly Calibrated";
+        snprintf(cal_line, sizeof(cal_line),
+                 "Calibration: %s   |   RMS Error vs Float: %.6f   |   Channels: %d (slim %.2f)", hit_s,
+                 info.rms_error, info.channels, info.slim_value);
     } else {
         snprintf(cal_line, sizeof(cal_line), "Status: Idle (no model loaded)");
     }
@@ -1589,12 +1576,8 @@ static void update_settings_modal_text(const audio_task_stats &stats)
 #endif
 
     char pie_line[64];
-#ifdef CONFIG_ESP_NAM_P4_PIE
-    snprintf(pie_line, sizeof(pie_line), "PIE Self-Test: %s (max diff %d LSB)",
+    snprintf(pie_line, sizeof(pie_line), "PIE 3ch/8ch Self-Test: %s (max diff %d LSB)",
              info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff);
-#else
-    snprintf(pie_line, sizeof(pie_line), "PIE Engine: Disabled");
-#endif
 
     const char *in_act_s = stats.in_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
     const char *out_act_s = stats.out_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";

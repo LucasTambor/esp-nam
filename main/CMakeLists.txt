@@ -33,10 +33,8 @@ if(CONFIG_ESP_NAM_UI)
 endif()
 
 set(main_reqs
-    nam
+    nam_riscv
     nam_amp
-    nam_p4
-    namb
     cab_ir
     tone_eq
     es8388_audio

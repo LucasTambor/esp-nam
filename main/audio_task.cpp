@@ -1,6 +1,5 @@
 #include "audio_task.h"
 
-#include "a2_lite_p4.h"
 #include "board_audio.h"
 #include "esp_attr.h"
 #include "esp_cpu.h"
@@ -13,13 +12,9 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nam_amp.h"
-#include "namb.h"
+#include "nam_riscv.h"
 #include "sdkconfig.h"
 #include "usb_audio.h"
-
-#ifdef CONFIG_ESP_NAM_P4_PIE
-#include "nam_p4.h"
-#endif
 
 #ifdef CONFIG_ESP_NAM_TONE_EQ
 #include "tone_eq.h"
@@ -45,7 +40,7 @@ static constexpr uint32_t kDefaultRoute = AUDIO_ROUTE_USB;
 #endif
 
 static esp_codec_dev_handle_t s_dev = nullptr;
-static nam::DSP *s_dsp = nullptr;
+static nam_riscv_model_t *s_dsp = nullptr;
 #if !CONFIG_FREERTOS_UNICORE
 static TaskHandle_t s_stage_b_task = nullptr;
 #endif
@@ -397,29 +392,6 @@ IRAM_ATTR static void p4_parallel_runner(ParallelSliceFn slice_fn, void *ctx)
     }
 }
 
-IRAM_ATTR static void a2_lite_p4_slice_adapter(void *ctx, int begin, int end)
-{
-    auto *job = static_cast<nam::wavenet::a2_lite_p4::FrameJob *>(ctx);
-    if (job->layer >= 0) {
-        job->model->run_layer_frames(job->layer, job->cond, begin, end);
-    } else {
-        job->model->run_head_frames(job->head_out, begin, end);
-    }
-}
-
-IRAM_ATTR static void parallel_dispatch(int begin, int end, void *ctx)
-{
-    auto *job = static_cast<nam::wavenet::a2_lite_p4::FrameJob *>(ctx);
-    if (job == nullptr || job->model == nullptr) {
-        return;
-    }
-    if ((end - begin) != 64) {
-        a2_lite_p4_slice_adapter(ctx, begin, end);
-        return;
-    }
-    p4_parallel_runner(a2_lite_p4_slice_adapter, ctx);
-}
-
 IRAM_ATTR static bool wait_stage_b_and_help(uint32_t budget_cycles)
 {
     s_core0_helping.store(1, std::memory_order_release);
@@ -649,11 +621,11 @@ static uint32_t execute_nam_and_ir_block(void)
 #endif
     }
 
-    nam::DSP *dsp = s_dsp;
+    nam_riscv_model_t *dsp = s_dsp;
     uint32_t cycles = 0;
     if (dsp != nullptr) {
         const int rc = nam_amp_process_mono_f32(
-            *dsp, s_job_in_f32, s_job_out_f32, kFrames, bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
+            dsp, s_job_in_f32, s_job_out_f32, kFrames, bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
             bits_to_float(s_model_norm_lin_bits.load(std::memory_order_relaxed)), &cycles);
         if (rc != 0) {
             s_io_errors.fetch_add(1, std::memory_order_relaxed);
@@ -985,7 +957,7 @@ static void ensure_swap_mutex(void)
     }
 }
 
-void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db)
+void audio_task_start(esp_codec_dev_handle_t dev, nam_riscv_model_t *dsp, float model_norm_db)
 {
     ensure_swap_mutex();
     s_dev = dev;
@@ -1025,10 +997,7 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
     audio_task_set_ir_enabled(1);
 
 #if !CONFIG_FREERTOS_UNICORE
-    nam::namb_set_parallel_fn(parallel_dispatch);
-#ifdef CONFIG_ESP_NAM_P4_PIE
-    nam_p4_set_parallel_runner(p4_parallel_runner);
-#endif
+    nam_riscv_set_parallel_runner(p4_parallel_runner);
 #ifdef CONFIG_ESP_NAM_CAB_IR
     cab_ir_set_parallel_runner(p4_parallel_runner);
 #endif
@@ -1077,7 +1046,7 @@ bool audio_task_hold_nam(void)
     return true;
 }
 
-void audio_task_release_nam(nam::DSP *dsp, float model_norm_db)
+void audio_task_release_nam(nam_riscv_model_t *dsp, float model_norm_db)
 {
     s_dsp = dsp;
 #ifdef CONFIG_ESP_NAM_CAB_IR

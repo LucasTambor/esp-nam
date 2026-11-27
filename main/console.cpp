@@ -529,11 +529,7 @@ static int cmd_stats(int argc, char **argv)
 
     model_store_info_t minfo = {};
     model_store_get_info(&minfo);
-#ifdef CONFIG_ESP_NAM_P4_PIE
     printf("pie_self_test %s (max_lsb_diff %d)\n", minfo.pie_self_test_ok ? "pass" : "fail", minfo.pie_self_test_diff);
-#else
-    printf("pie_self_test disabled\n");
-#endif
     printf("engine %s\n", minfo.engine);
     printf("model %s\n", minfo.name);
     printf("model_loading %d\n", minfo.loading ? 1 : 0);
