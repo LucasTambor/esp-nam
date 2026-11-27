@@ -1,10 +1,11 @@
 # ESP-NAM
 
-Standalone real-time [Neural Amp Modeler](https://www.neuralampmodeler.com/) (`NAM Core`) guitar amplifier, cabinet impulse response (`IR`) convolver, and three-band tone stack running on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `400 MHz` dual-core RISC-V, `32 MB` `250 MHz` Hex PSRAM) with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` stereo codec + `STM32G030F6P6` jack controller) and the **7-inch `1024x600` MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
+Standalone real-time [Neural Amp Modeler](https://www.neuralampmodeler.com/) (`NAM Core`) guitar amplifier, cabinet impulse response (`IR`) convolver, and three-band tone stack running on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `400 MHz` dual-core RISC-V, `32 MB` `250 MHz` Hex PSRAM) with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` stereo codec + `STM32G030F6P6` jack controller), **USB Host UAC 1.0 Audio** (`48 kHz`, `16/24/32-bit` PCM over the onboard `USB 2.0 Type-A` port), and the **7-inch `1024x600` MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
 
-Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) at **`3.27 ms` end-to-end hardware latency** (`2.67 ms` I2S DMA + `0.60 ms` `ES8388` converter group delay).
+Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) at **`3.27 ms` end-to-end hardware latency** on `I2S -> I2S`, with dynamic runtime **`I2S` / `USB`** selection per direction (`IN`, `OUT`) and automatic fallback to `USB` when no `ES8388` codec is connected.
 
 - **Full-size 8-channel NAM A2 models at 48 kHz.** The 23-layer, 8-channel WaveNet (`12,146` weights) executes in `1.01 ms` (`402k` cycles, `9.69x` faster than IEEE `float32`) using hand-written ESP32-P4 128-bit RISC-V PIE (`Xesppie`) vector kernels in internal `L2MEM` SRAM + `IRAM`, split concurrently across both cores with `< 2e-4` RMS error against float `NAM Core`.
+- **Dynamic `I2S` and `USB Host UAC 1.0` audio routing.** Connect any class-compliant `48 kHz` `16/24/32-bit` USB guitar interface, USB-C headset/DAC dongle, or USB hub to the **USB 2.0 Type-A** port. Route Input and Output independently (`I2S->I2S`, `USB->USB`, `USB->I2S`, `I2S->USB`) live from the touchscreen or `nam>` CLI, or boot standalone with no `M144` codec attached.
 - **Direct `.nam` and `.namb` loading from microSD.** Copy standard `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. First load calibrates per-layer dynamic scales on device and writes a `608`-byte `.p4cache` beside the model so subsequent loads complete in `~0.7 s`.
 - **Multi-architecture `NAM Core` support.** 3-channel `A2-Lite` / `Nano`, `LSTM`, `ConvNet`, and `Linear` captures execute natively in IEEE `float32` via upstream `NeuralAmpModelerCore` (`3ch` `A2-Lite` runs in `0.62 ms` across both cores).
 - **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Loads `16/24/32-bit PCM` and `32-bit float` RIFF/WAVE cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
@@ -20,7 +21,8 @@ Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) 
 | Component | Part / Specification | Role |
 | --- | --- | --- |
 | **Main Board** | `ESP32-P4X-Function-EV-Board` (`ESP32-P4` rev `v3.2`) | Dual-core `400 MHz` RISC-V (`Xesppie` + FPU), `768 KB` HP `L2MEM`, `32 MB` Hex PSRAM, `16 MB` QIO Flash |
-| **Audio Codec Module** | `M5Stack Module Audio` (`SKU: M144`) | External `ES8388` stereo 24-bit codec (`0x10`) + `STM32G030F6P6` TRRS/jack controller (`0x33`) |
+| **Audio Codec Module** | `M5Stack Module Audio` (`SKU: M144`, *optional*) | External `ES8388` stereo 24-bit codec (`0x10`) + `STM32G030F6P6` TRRS/jack controller (`0x33`) |
+| **USB Audio Host** | Onboard `USB 2.0 Type-A` (`OTG_HS`, `500 mA` VBUS) | UAC 1.0 host (`48 kHz`, `16/24/32-bit` PCM, mono/stereo/multi-ch, USB 2.0 hub support) |
 | **Display & Touch** | `7-inch 1024x600 MIPI-DSI` (`EK79007` + `GT911`) | 2-lane MIPI-DSI RGB565 panel (`60 Hz`, `DMA2D`) + capacitive touch (`0x5D` / `0x14`) |
 | **Storage** | Onboard MicroSD Slot (`SDMMC` Slot 0, 4-bit) | High-speed FAT32 storage mounted at `/sdcard` (`GPIO39..44`, `LDO_VO4`) for `.nam`, `.namb`, `.p4cache`, `.wav` |
 | **Console / Flash** | Onboard `USB Serial/JTAG` (`Type-C`, `/dev/ttyACM0`) | Flashing, structured boot/telemetry logs, and interactive `nam>` shell |
@@ -103,11 +105,11 @@ flowchart LR
 | `J1` Pin 31 (`GPIO26`) | `J6` `PWM` | Backlight LEDC PWM (`BSP_LCD_BACKLIGHT`). |
 | External 5 V USB on LCD `J1` *(or `J1` Pin 2 `5V` + Pin 39 `GND`)* | LCD `J1` USB *(or `J6` `5V` + `GND`)* | Dedicated USB power on LCD `J1` is recommended. |
 
-### 4. Audio Jacks & MicroSD Card Preparation
+### 4. Audio Jacks, USB Host Audio & MicroSD Card Preparation
 
 1. Format a microSD card as **FAT32** and copy `.nam` / `.namb` amp captures and `.wav` cabinet impulse responses into the **root directory** (`/sdcard` on device), then insert the card into the onboard **MicroSD slot**.
-2. Connect a mono guitar / instrument cable (`3.5 mm` TRS) to the **TRS input jack** on `M144`.
-3. Connect stereo headphones (`3.5 mm` stereo TRS plug) to the **TRRS headphone jack** on `M144`.
+2. **Analog I2S (`M144`, optional)**: Connect a mono guitar cable (`3.5 mm` TRS) to the **TRS input jack** on `M144` and stereo headphones (`3.5 mm` TRS) to the **TRRS headphone jack** on `M144`. If `M144` is omitted, disconnect it completely from `J1` (do not leave `SDA`/`SCL` attached to an unpowered `M144`); firmware automatically falls back to USB audio.
+3. **USB Host UAC 1.0 (`USB 2.0 Type-A`, optional or standalone)**: Plug any class-compliant **UAC 1.0** interface, USB guitar link cable, USB-C headset/DAC adapter, or USB hub into the onboard **USB 2.0 Type-A** port (`48 kHz`, `16-bit` `2B`, `24-bit` `3B`/`4B`, or `32-bit` `4B` PCM; `Ch 1` or `Ch 2` selectable for 2-input mic/Hi-Z interfaces). Leave the adjacent **USB 2.0 Type-C** port unconnected while using Type-A (shared `OTG_HS` PHY).
 4. Connect the host PC to the **USB Serial/JTAG** Type-C port (`/dev/ttyACM0`) and switch board power **ON**.
 
 ---
@@ -118,7 +120,8 @@ flowchart LR
 
 - **Header Bar**:
   - **Top-Left `SD` Badge**: Displays mounted card capacity and root file count; tap to rescan `/sdcard`.
-  - **Top-Right Rate Pill & Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active engine (`NAM-P4 PIE` vs `NAM Core Float`), boot self-test status, `.p4cache` hit/calibration state, float-vs-PIE RMS error, active Cabinet IR taps and execution time, 3-band EQ gains, mean/peak block processing time against the `1.333 ms` budget, `CPU0`/`CPU1` load, block counters, free `L2MEM` / Hex PSRAM, and a **`Reset Stats`** button.
+  - **`IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: 1-tap dynamic input and output routing toggles (persisted in NVS). Color-coded blue for `I2S`, green for active streaming `USB` (including `C1`/`C2` channel badge on stereo USB inputs), and amber (`USB --`) while waiting for a USB audio device.
+  - **Top-Right Rate Pill & Settings Gear**: Displays live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) and opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active engine (`NAM-P4 PIE` vs `NAM Core Float`), `.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
 - **24-Segment `IN` and `OUT` Peak Meters**: Left and right vertical LED bar meters (`-60.0` to `0.0 dBFS`) with live numeric dBFS readouts updated at `30 Hz`.
 - **Six Rotary Halo Knobs** (drag to adjust; **double-tap** any knob cap or label to reset to default; automatically saved to NVS after `400 ms` idle):
   - **`Input`** (`-20.0` to `+20.0 dB`, `0.5 dB` steps, default `0.0 dB`): Pre-amp input drive.
@@ -158,6 +161,7 @@ Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyA
 
 | Command | Arguments | Description |
 | --- | --- | --- |
+| `audio` | `[in <i2s\|usb> \| out <i2s\|usb> \| ch <1\|2> \| vol <0..100>]` | Query `ES8388` & `UAC 1.0` device/ring status, switch `IN`/`OUT` routes live, select USB input `Ch 1`/`2`, or set USB TX volume (`0..100%`). |
 | `models` | — | Mount `/sdcard` and list sorted `.nam` and `.namb` captures with `[1..N]` indices and sizes. |
 | `model` | `[<file.nam\|index\|none>]` | Print active model telemetry, load by filename or `[1..N]` index, or pass `none` to unload. |
 | `irs` | — | Mount `/sdcard` and list sorted `.wav` Cabinet IR files with `[1..N]` indices and sizes. |
@@ -208,10 +212,11 @@ main/
   ir_store.{h,cpp}      Async .wav Cabinet IR scanner/loader, self-test, NVS nam/ir
   dsp_settings.{h,c}    Debounced (400 ms) NVS persistence for Gain, Gate, EQ, IR enable, Slim
   sdcard.{h,c}          Mutex-guarded 4-bit SDMMC Slot 0 mount/unmount recovery + sd_worker
+  usb_audio.{h,c}       USB Host OTG_HS + UAC 1.0 FreeRTOS event and streaming worker tasks (Core 0)
   console.{h,cpp}       USB Serial/JTAG REPL commands and telemetry formatting
   hmi/
-    display_init.{h,c}  EK79007 1024x600 MIPI-DSI + GT911 touch registration (DOUBLE_PARTIAL)
-    ui.{h,cpp}          ESP-NAM LVGL v9 interface, /sdcard modals, and Settings/Telemetry modal
+    display_init.{h,c}  EK79007 1024x600 MIPI-DSI + GT911 touch registration (DOUBLE_PARTIAL, 0x5D/0x14)
+    ui.{h,cpp}          ESP-NAM LVGL v9 interface, I/O route pills, /sdcard modals, and Telemetry modal
 components/
   nam/                  Compiles upstream NeuralAmpModelerCore (WHOLE_ARCHIVE ConfigParserRegistry)
   namb/                 .namb binary loader + dual-core 3-channel A2LiteP4Model in L2MEM/IRAM
@@ -221,6 +226,7 @@ components/
   tone_eq/              3-band post-cabinet biquad equalizer wrapping esp_ae_eq (Q27 32-bit headroom)
   es8388_audio/         Board-agnostic ES8388 + full-duplex I2S driver, 5 mA pad damping, sleeve cancellation
   audio_module/         M5Stack Module Audio STM32G030F6P6 (0x33) mic bias and jack control
+  uac_audio/            Taskless OTG_HS UAC 1.0 (48 kHz, 16/24/32-bit) engine, L2MEM SPSC rings, PI resampler
 third_party/
   NeuralAmpModelerCore/ Upstream MIT C++ DSP library (WaveNet, LSTM, ConvNet, Linear, WAV/JSON parsers)
   nam-binary-loader/    Upstream MIT .namb binary model format loader
@@ -239,4 +245,4 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, dual-core
 
 - `third_party/NeuralAmpModelerCore` — MIT License (Steven Atkinson and contributors).
 - `third_party/nam-binary-loader` — MIT License (TONE3000).
-- Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp_lvgl_adapter`, `lvgl`) retain their respective Apache-2.0 / MIT licenses.
+- Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp_lvgl_adapter`, `usb`, `usb_host_uac`, `lvgl`) retain their respective Apache-2.0 / MIT licenses.

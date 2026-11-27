@@ -10,7 +10,9 @@
 #include "model_store.h"
 #include "sdcard.h"
 #include "tone_eq.h"
+#include "usb_audio.h"
 
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +57,11 @@ static lv_obj_t *s_bypass_btn = nullptr;
 static lv_obj_t *s_bypass_title = nullptr;
 static lv_obj_t *s_sd_btn = nullptr;
 static lv_obj_t *s_sd_label = nullptr;
+static lv_obj_t *s_in_route_btn = nullptr;
+static lv_obj_t *s_in_route_lbl = nullptr;
+static lv_obj_t *s_out_route_btn = nullptr;
+static lv_obj_t *s_out_route_lbl = nullptr;
+static lv_obj_t *s_rate_lbl = nullptr;
 static lv_obj_t *s_model_detail_label = nullptr;
 static lv_obj_t *s_telemetry_label = nullptr;
 
@@ -89,13 +96,23 @@ static int s_modal_file_count = 0;
 /* Settings / Telemetry Modal widgets */
 static lv_obj_t *s_settings_backdrop = nullptr;
 static lv_obj_t *s_settings_body_label = nullptr;
+static lv_obj_t *s_usb_ch_btn = nullptr;
+static lv_obj_t *s_usb_ch_lbl = nullptr;
 
 static bool s_syncing_controls = false;
 static int s_last_bypass = -1;
 static int s_last_gate_en = -1;
 static int s_last_gate_state = -1;
 static int s_last_eq_en = -1;
+static int s_last_usb_ch = -1;
 static char s_last_sd_text[64] = "";
+static char s_last_in_route_text[32] = "";
+static uint32_t s_last_in_route_border = 0;
+static uint32_t s_last_in_route_bg = 0;
+static char s_last_out_route_text[32] = "";
+static uint32_t s_last_out_route_border = 0;
+static uint32_t s_last_out_route_bg = 0;
+static char s_last_rate_text[32] = "";
 static char s_last_nam_text[192] = "";
 static char s_last_detail_text[224] = "";
 static char s_last_arch_text[32] = "";
@@ -514,6 +531,165 @@ static void on_sd_clicked(lv_event_t *e)
     sdcard_request_refresh();
 }
 
+static double compute_active_latency_ms(const audio_task_stats &stats, const uac_audio_status_t &uac)
+{
+    const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
+    const bool in_i2s = stats.i2s_available != 0 && stats.in_route_active == AUDIO_ROUTE_I2S;
+    const bool out_i2s = stats.i2s_available != 0 && stats.out_route_active == AUDIO_ROUTE_I2S;
+    const bool using_i2s = in_i2s || out_i2s;
+    constexpr double kHalfCodecDelayMs = 0.30;
+    constexpr double kUsbUrbMs = 2.00;
+    const double in_lat_ms = in_i2s ? (block_ms + kHalfCodecDelayMs)
+                                    : (kUsbUrbMs + (1000.0 * uac.rx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
+    const double out_lat_ms = out_i2s ? (block_ms + kHalfCodecDelayMs)
+                                      : ((1000.0 * uac.tx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ +
+                                         3.0 * kUsbUrbMs);
+    return in_lat_ms + out_lat_ms + (using_i2s ? 0.0 : block_ms);
+}
+
+static void update_route_pills(const audio_task_stats &stats, const uac_audio_status_t &uac)
+{
+    if (s_in_route_btn != nullptr && s_in_route_lbl != nullptr) {
+        char in_txt[32];
+        uint32_t in_border = 0x2EA8FF;
+        uint32_t in_bg = 0x101318;
+        uint32_t in_fg = 0xD8E2F0;
+        if (stats.in_route_active == AUDIO_ROUTE_I2S) {
+            snprintf(in_txt, sizeof(in_txt), "IN: I2S");
+        } else if (uac.rx.streaming) {
+            if (uac.rx.channels >= 2) {
+                snprintf(in_txt, sizeof(in_txt), "IN: USB C%d", stats.usb_in_ch);
+            } else {
+                snprintf(in_txt, sizeof(in_txt), "IN: USB");
+            }
+            in_border = 0x48D597;
+            in_bg = 0x122620;
+            in_fg = 0xF2F6FA;
+        } else {
+            snprintf(in_txt, sizeof(in_txt), "IN: USB --");
+            in_border = 0xE6A23C;
+            in_bg = 0x241D14;
+            in_fg = 0xFFD280;
+        }
+        if (strcmp(in_txt, s_last_in_route_text) != 0) {
+            snprintf(s_last_in_route_text, sizeof(s_last_in_route_text), "%s", in_txt);
+            lv_label_set_text(s_in_route_lbl, in_txt);
+            lv_obj_set_style_text_color(s_in_route_lbl, lv_color_hex(in_fg), 0);
+        }
+        if (in_border != s_last_in_route_border) {
+            s_last_in_route_border = in_border;
+            lv_obj_set_style_border_color(s_in_route_btn, lv_color_hex(in_border), 0);
+        }
+        if (in_bg != s_last_in_route_bg) {
+            s_last_in_route_bg = in_bg;
+            lv_obj_set_style_bg_color(s_in_route_btn, lv_color_hex(in_bg), 0);
+        }
+    }
+
+    if (s_out_route_btn != nullptr && s_out_route_lbl != nullptr) {
+        char out_txt[32];
+        uint32_t out_border = 0x2EA8FF;
+        uint32_t out_bg = 0x101318;
+        uint32_t out_fg = 0xD8E2F0;
+        if (stats.out_route_active == AUDIO_ROUTE_I2S) {
+            snprintf(out_txt, sizeof(out_txt), "OUT: I2S");
+        } else if (uac.tx.streaming) {
+            snprintf(out_txt, sizeof(out_txt), "OUT: USB");
+            out_border = 0x48D597;
+            out_bg = 0x122620;
+            out_fg = 0xF2F6FA;
+        } else {
+            snprintf(out_txt, sizeof(out_txt), "OUT: USB --");
+            out_border = 0xE6A23C;
+            out_bg = 0x241D14;
+            out_fg = 0xFFD280;
+        }
+        if (strcmp(out_txt, s_last_out_route_text) != 0) {
+            snprintf(s_last_out_route_text, sizeof(s_last_out_route_text), "%s", out_txt);
+            lv_label_set_text(s_out_route_lbl, out_txt);
+            lv_obj_set_style_text_color(s_out_route_lbl, lv_color_hex(out_fg), 0);
+        }
+        if (out_border != s_last_out_route_border) {
+            s_last_out_route_border = out_border;
+            lv_obj_set_style_border_color(s_out_route_btn, lv_color_hex(out_border), 0);
+        }
+        if (out_bg != s_last_out_route_bg) {
+            s_last_out_route_bg = out_bg;
+            lv_obj_set_style_bg_color(s_out_route_btn, lv_color_hex(out_bg), 0);
+        }
+    }
+
+    if (s_rate_lbl != nullptr) {
+        char rate_txt[32];
+        const bool in_ready = (stats.in_route_active == AUDIO_ROUTE_I2S) || uac.rx.streaming;
+        const bool out_ready = (stats.out_route_active == AUDIO_ROUTE_I2S) || uac.tx.streaming;
+        if (!in_ready || !out_ready) {
+            snprintf(rate_txt, sizeof(rate_txt), "48k | USB --");
+        } else if (stats.in_route_active == AUDIO_ROUTE_I2S && stats.out_route_active == AUDIO_ROUTE_I2S) {
+            snprintf(rate_txt, sizeof(rate_txt), "48k | 3.27 ms");
+        } else {
+            snprintf(rate_txt, sizeof(rate_txt), "48k | %.1f ms", compute_active_latency_ms(stats, uac));
+        }
+        if (strcmp(rate_txt, s_last_rate_text) != 0) {
+            snprintf(s_last_rate_text, sizeof(s_last_rate_text), "%s", rate_txt);
+            lv_label_set_text(s_rate_lbl, rate_txt);
+        }
+    }
+
+    if (s_usb_ch_lbl != nullptr && stats.usb_in_ch != s_last_usb_ch) {
+        s_last_usb_ch = stats.usb_in_ch;
+        lv_label_set_text_fmt(s_usb_ch_lbl, "USB In: Ch %d", stats.usb_in_ch);
+    }
+}
+
+static void on_in_route_clicked(lv_event_t *e)
+{
+    (void)e;
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    if (st.i2s_available == 0) {
+        return;
+    }
+    const int next = (st.in_route_active == AUDIO_ROUTE_USB) ? AUDIO_ROUTE_I2S : AUDIO_ROUTE_USB;
+    audio_task_set_input_route(next);
+    dsp_settings_UpdateRoutes(next, st.out_route_pref);
+    audio_task_copy_stats(&st);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
+    update_route_pills(st, uac);
+}
+
+static void on_out_route_clicked(lv_event_t *e)
+{
+    (void)e;
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    if (st.i2s_available == 0) {
+        return;
+    }
+    const int next = (st.out_route_active == AUDIO_ROUTE_USB) ? AUDIO_ROUTE_I2S : AUDIO_ROUTE_USB;
+    audio_task_set_output_route(next);
+    dsp_settings_UpdateRoutes(st.in_route_pref, next);
+    audio_task_copy_stats(&st);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
+    update_route_pills(st, uac);
+}
+
+static void on_usb_ch_clicked(lv_event_t *e)
+{
+    (void)e;
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    const int next_ch = (st.usb_in_ch == 2) ? 1 : 2;
+    audio_task_set_usb_input_channel(next_ch);
+    dsp_settings_UpdateUsbChannel(next_ch);
+    audio_task_copy_stats(&st);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
+    update_route_pills(st, uac);
+}
+
 static void on_slim_pill_clicked(lv_event_t *e)
 {
     (void)e;
@@ -832,9 +1008,17 @@ static void update_nam_bar_state(const audio_task_stats &stats)
         text_hex = 0xFF8080;
     } else {
         snprintf(name_buf, sizeof(name_buf), "Select NAM Model...");
+        const char *in_tag = stats.in_route_active == AUDIO_ROUTE_USB ? "USB" : "I2S";
+        const char *out_tag = stats.out_route_active == AUDIO_ROUTE_USB ? "USB" : "I2S";
+        char dry_tag[40];
+        if (stats.bypass != 0) {
+            snprintf(dry_tag, sizeof(dry_tag), "Dry %s->%s Bypass", in_tag, out_tag);
+        } else {
+            snprintf(dry_tag, sizeof(dry_tag), "Active %s->%s (no amp)", in_tag, out_tag);
+        }
         snprintf(detail_buf, sizeof(detail_buf),
                  "%s  |  %s  |  Tap folder or < > to load .nam / .wav",
-                 stats.bypass ? "Dry I2S Bypass" : "Active Chain (no amp)", ir_tag);
+                 dry_tag, ir_tag);
         snprintf(arch_buf, sizeof(arch_buf), "NO MODEL");
         snprintf(loud_buf, sizeof(loud_buf), "BYPASS");
     }
@@ -953,6 +1137,8 @@ static void update_settings_modal_text(const audio_task_stats &stats)
     model_store_get_info(&info);
     ir_store_info_t ir_info = {};
     ir_store_get_info(&ir_info);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
 
     const uint32_t cpu_hz = static_cast<uint32_t>(esp_clk_cpu_freq());
     const double proc_ms =
@@ -961,8 +1147,36 @@ static void update_settings_modal_text(const audio_task_stats &stats)
         (stats.cycles_max == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_max) * 1000.0) / cpu_hz;
     const double ir_ms =
         (stats.ir_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.ir_cycles) * 1000.0) / cpu_hz;
-    const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    const double total_lat_ms = BOARD_AUDIO_DMA_DESC * block_ms + 0.60;
+    const double total_lat_ms = compute_active_latency_ms(stats, uac);
+
+    char usb_rx_line[160];
+    if (uac.rx.connected && uac.rx.format_supported) {
+        snprintf(usb_rx_line, sizeof(usb_rx_line),
+                 "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Ch%d]  Fill %" PRIu32 "f  U/O %" PRIu32 "/%" PRIu32,
+                 uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.bit_resolution, uac.rx.subframe_size, uac.rx.channels,
+                 stats.usb_in_ch, uac.rx.ring_fill_frames, uac.rx.underruns, uac.rx.overruns);
+    } else if (uac.rx.connected) {
+        snprintf(usb_rx_line, sizeof(usb_rx_line), "\"%.28s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+                 uac.rx.product, uac.rx.vid, uac.rx.pid);
+    } else {
+        snprintf(usb_rx_line, sizeof(usb_rx_line), "Disconnected (OTG_HS Type-A)   |   Selected Input: Ch %d",
+                 stats.usb_in_ch);
+    }
+
+    char usb_tx_line[160];
+    if (uac.tx.connected && uac.tx.format_supported) {
+        snprintf(usb_tx_line, sizeof(usb_tx_line),
+                 "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Vol %d%%]  Fill %" PRIu32 "f  U/O %" PRIu32
+                 "/%" PRIu32,
+                 uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.bit_resolution, uac.tx.subframe_size, uac.tx.channels,
+                 stats.usb_out_vol, uac.tx.ring_fill_frames, uac.tx.underruns, uac.tx.overruns);
+    } else if (uac.tx.connected) {
+        snprintf(usb_tx_line, sizeof(usb_tx_line), "\"%.28s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+                 uac.tx.product, uac.tx.vid, uac.tx.pid);
+    } else {
+        snprintf(usb_tx_line, sizeof(usb_tx_line), "Disconnected (OTG_HS Type-A)   |   Output Volume: %d%%",
+                 stats.usb_out_vol);
+    }
 
     char cal_line[128];
     if (info.loading) {
@@ -993,29 +1207,35 @@ static void update_settings_modal_text(const audio_task_stats &stats)
                  ir_info.self_test_ok ? "PASS" : "FAIL", ir_info.self_test_max_err);
     }
 
+    const char *in_act_s = stats.in_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
+    const char *out_act_s = stats.out_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
+    const char *codec_s = stats.i2s_available ? "Online (ES8388 @ 0x10)" : "Offline (Auto USB Fallback)";
+
     lv_label_set_text_fmt(
         s_settings_body_label,
+        "Audio Routing:      IN: %s   |   OUT: %s   |   ES8388: %s\n"
+        "USB Host RX (In):   %s\n"
+        "USB Host TX (Out):  %s\n"
         "Active Engine:      %s   |   PIE Self-Test: %s (max diff %d LSB)\n"
         "Active Model:       %s\n"
         "%s\n"
         "Cabinet IR:         %s\n"
-        "3-Band EQ:          %s   |   Bass %.1f (%+.1f dB)  Mid %.1f (%+.1f dB)  Treble %.1f (%+.1f dB)\n\n"
-        "Block Processing:   %.3f ms mean  (%.3f ms peak)  /  1.333 ms budget\n"
-        "Silicon Cycles:     %lu mean  |  %lu max  |  %lu budget  @  %lu MHz\n"
-        "Total Latency:      %.2f ms  (2.67 ms I2S DMA  +  0.60 ms ES8388)\n\n"
-        "Core Load:          CPU0  %d%%   |   CPU1  %d%%\n"
-        "Block Counters:     Played %lu   |   Missed %lu   |   I2S IO Errors %lu\n"
-        "Free Memory:        Internal SRAM %.1f KB   |   Hex PSRAM %.1f MB",
-        info.engine, info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff,
-        info.loading ? info.pending_name : info.name, cal_line, ir_line, stats.eq_enabled ? "ON" : "OFF",
-        static_cast<double>(stats.eq_bass), static_cast<double>(tone_eq_dial_to_db(stats.eq_bass)),
-        static_cast<double>(stats.eq_mid), static_cast<double>(tone_eq_dial_to_db(stats.eq_mid)),
-        static_cast<double>(stats.eq_treble), static_cast<double>(tone_eq_dial_to_db(stats.eq_treble)), proc_ms,
-        max_ms, static_cast<unsigned long>(stats.cycles_mean), static_cast<unsigned long>(stats.cycles_max),
-        static_cast<unsigned long>(stats.budget_cycles), static_cast<unsigned long>(cpu_hz / 1000000u), total_lat_ms,
-        stats.cpu0_busy_pct, stats.cpu1_busy_pct, static_cast<unsigned long>(stats.nam_played),
-        static_cast<unsigned long>(stats.missed), static_cast<unsigned long>(stats.io_errors),
+        "3-Band EQ:          %s   |   Bass %.1f (%+.1f dB)  Mid %.1f (%+.1f dB)  Treble %.1f (%+.1f dB)\n"
+        "Block Processing:   %.3f ms mean  (%.3f ms peak)  /  1.333 ms budget  (%lu / %lu cyc @ %lu MHz)\n"
+        "Active Latency:     %.2f ms   |   CPU0 %d%%  CPU1 %d%%   |   Played %lu  Missed %lu  I2S Err %lu\n"
+        "Free Memory:        Internal %.1f KB (L2MEM DMA %.1f KB)   |   Hex PSRAM %.1f MB",
+        in_act_s, out_act_s, codec_s, usb_rx_line, usb_tx_line, info.engine, info.pie_self_test_ok ? "PASS" : "FAIL",
+        info.pie_self_test_diff, info.loading ? info.pending_name : info.name, cal_line, ir_line,
+        stats.eq_enabled ? "ON" : "OFF", static_cast<double>(stats.eq_bass),
+        static_cast<double>(tone_eq_dial_to_db(stats.eq_bass)), static_cast<double>(stats.eq_mid),
+        static_cast<double>(tone_eq_dial_to_db(stats.eq_mid)), static_cast<double>(stats.eq_treble),
+        static_cast<double>(tone_eq_dial_to_db(stats.eq_treble)), proc_ms, max_ms,
+        static_cast<unsigned long>(stats.cycles_mean), static_cast<unsigned long>(stats.budget_cycles),
+        static_cast<unsigned long>(cpu_hz / 1000000u), total_lat_ms, stats.cpu0_busy_pct, stats.cpu1_busy_pct,
+        static_cast<unsigned long>(stats.nam_played), static_cast<unsigned long>(stats.missed),
+        static_cast<unsigned long>(stats.io_errors),
         static_cast<double>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) / 1024.0,
+        static_cast<double>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)) / 1024.0,
         static_cast<double>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) / (1024.0 * 1024.0));
 }
 
@@ -1110,6 +1330,9 @@ static void ui_timer_cb(lv_timer_t *timer)
 
     s_tick_div++;
     if ((s_tick_div % 5u) == 1u) {
+        uac_audio_status_t uac = {};
+        usb_audio_get_status(&uac);
+        update_route_pills(stats, uac);
         update_nam_bar_state(stats);
         update_ir_bar_state(stats);
         update_settings_modal_text(stats);
@@ -1122,15 +1345,15 @@ static void ui_timer_cb(lv_timer_t *timer)
         } else if (sd.mounted) {
             const double gb = static_cast<double>(sd.total_bytes) / (1024.0 * 1024.0 * 1024.0);
             if (gb >= 1.0) {
-                snprintf(sd_buf, sizeof(sd_buf), "SD: %.1f GB (%lu files)", gb,
+                snprintf(sd_buf, sizeof(sd_buf), "SD: %.1fG (%lu)", gb,
                          static_cast<unsigned long>(sd.file_count));
             } else {
-                snprintf(sd_buf, sizeof(sd_buf), "SD: %.0f MB (%lu files)",
+                snprintf(sd_buf, sizeof(sd_buf), "SD: %.0fM (%lu)",
                          static_cast<double>(sd.total_bytes) / (1024.0 * 1024.0),
                          static_cast<unsigned long>(sd.file_count));
             }
         } else {
-            snprintf(sd_buf, sizeof(sd_buf), "SD: Absent (tap)");
+            snprintf(sd_buf, sizeof(sd_buf), "SD: Absent");
         }
         if (strcmp(sd_buf, s_last_sd_text) != 0) {
             snprintf(s_last_sd_text, sizeof(s_last_sd_text), "%s", sd_buf);
@@ -1139,11 +1362,13 @@ static void ui_timer_cb(lv_timer_t *timer)
                                           sd.mounted ? lv_color_hex(0x2EA8FF) : lv_color_hex(0x323A4A), 0);
         }
 
-        char tel[160];
+        char tel[192];
+        const unsigned long usb_uo = static_cast<unsigned long>(uac.rx.underruns + uac.rx.overruns +
+                                                                uac.tx.underruns + uac.tx.overruns);
         snprintf(tel, sizeof(tel),
-                 "NAM Played: %lu   |   Missed: %lu   |   IO Err: %lu   |   CPU0: %d%%   CPU1: %d%%",
+                 "NAM Played: %lu  |  Missed: %lu  |  IO Err: %lu  |  USB U/O: %lu  |  CPU0: %d%%  CPU1: %d%%",
                  static_cast<unsigned long>(stats.nam_played), static_cast<unsigned long>(stats.missed),
-                 static_cast<unsigned long>(stats.io_errors), stats.cpu0_busy_pct, stats.cpu1_busy_pct);
+                 static_cast<unsigned long>(stats.io_errors), usb_uo, stats.cpu0_busy_pct, stats.cpu1_busy_pct);
         lv_label_set_text(s_telemetry_label, tel);
     }
 }
@@ -1409,7 +1634,7 @@ static void build_settings_modal(lv_obj_t *scr)
     lv_obj_add_event_cb(s_settings_backdrop, on_settings_backdrop_clicked, LV_EVENT_CLICKED, nullptr);
 
     lv_obj_t *card = lv_obj_create(s_settings_backdrop);
-    lv_obj_set_size(card, 740, 468);
+    lv_obj_set_size(card, 796, 512);
     lv_obj_center(card);
     lv_obj_set_scrollable(card, false);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x161A22), 0);
@@ -1421,7 +1646,7 @@ static void build_settings_modal(lv_obj_t *scr)
 
     lv_obj_t *top = lv_obj_create(card);
     lv_obj_set_pos(top, 0, 0);
-    lv_obj_set_size(top, 696, 46);
+    lv_obj_set_size(top, 752, 46);
     lv_obj_set_scrollable(top, false);
     lv_obj_set_style_bg_opa(top, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(top, 0, 0);
@@ -1432,6 +1657,22 @@ static void build_settings_modal(lv_obj_t *scr)
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(hdr, lv_color_hex(0xF2F6FA), 0);
     lv_obj_align(hdr, LV_ALIGN_LEFT_MID, 0, 0);
+
+    s_usb_ch_btn = lv_button_create(top);
+    lv_obj_set_size(s_usb_ch_btn, 126, 40);
+    lv_obj_align(s_usb_ch_btn, LV_ALIGN_RIGHT_MID, -186, 0);
+    lv_obj_set_style_bg_color(s_usb_ch_btn, lv_color_hex(0x1B2432), 0);
+    lv_obj_set_style_border_color(s_usb_ch_btn, lv_color_hex(0x2EA8FF), 0);
+    lv_obj_set_style_border_width(s_usb_ch_btn, 1, 0);
+    lv_obj_set_style_radius(s_usb_ch_btn, 10, 0);
+    lv_obj_set_style_shadow_width(s_usb_ch_btn, 0, 0);
+    lv_obj_add_event_cb(s_usb_ch_btn, on_usb_ch_clicked, LV_EVENT_CLICKED, nullptr);
+
+    s_usb_ch_lbl = lv_label_create(s_usb_ch_btn);
+    lv_label_set_text(s_usb_ch_lbl, "USB In: Ch 1");
+    lv_obj_set_style_text_font(s_usb_ch_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_usb_ch_lbl, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_center(s_usb_ch_lbl);
 
     lv_obj_t *rst_btn = lv_button_create(top);
     lv_obj_set_size(rst_btn, 126, 40);
@@ -1454,21 +1695,21 @@ static void build_settings_modal(lv_obj_t *scr)
 
     lv_obj_t *panel = lv_obj_create(card);
     lv_obj_set_pos(panel, 0, 56);
-    lv_obj_set_size(panel, 696, 366);
+    lv_obj_set_size(panel, 752, 412);
     lv_obj_set_scrollable(panel, false);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x0D1016), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(panel, lv_color_hex(0x232A38), 0);
     lv_obj_set_style_border_width(panel, 1, 0);
     lv_obj_set_style_radius(panel, 12, 0);
-    lv_obj_set_style_pad_all(panel, 18, 0);
+    lv_obj_set_style_pad_all(panel, 16, 0);
 
     s_settings_body_label = lv_label_create(panel);
     lv_label_set_text(s_settings_body_label, "Initializing telemetry...");
-    lv_obj_set_width(s_settings_body_label, 656);
+    lv_obj_set_width(s_settings_body_label, 718);
     lv_obj_set_style_text_font(s_settings_body_label, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_settings_body_label, lv_color_hex(0xD8E2F0), 0);
-    lv_obj_set_style_text_line_space(s_settings_body_label, 8, 0);
+    lv_obj_set_style_text_line_space(s_settings_body_label, 6, 0);
     lv_obj_align(s_settings_body_label, LV_ALIGN_TOP_LEFT, 0, 0);
 }
 
@@ -1514,7 +1755,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_pad_all(header, 0, 0);
 
     s_sd_btn = lv_button_create(header);
-    lv_obj_set_size(s_sd_btn, 236, 38);
+    lv_obj_set_size(s_sd_btn, 180, 38);
     lv_obj_align(s_sd_btn, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_bg_color(s_sd_btn, lv_color_hex(0x101318), 0);
     lv_obj_set_style_bg_opa(s_sd_btn, LV_OPA_COVER, 0);
@@ -1530,15 +1771,49 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_color(s_sd_label, lv_color_hex(0xD8E2F0), 0);
     lv_obj_center(s_sd_label);
 
+    s_in_route_btn = lv_button_create(header);
+    lv_obj_set_size(s_in_route_btn, 114, 38);
+    lv_obj_align(s_in_route_btn, LV_ALIGN_LEFT_MID, 188, 0);
+    lv_obj_set_style_bg_color(s_in_route_btn, lv_color_hex(0x101318), 0);
+    lv_obj_set_style_bg_opa(s_in_route_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_in_route_btn, lv_color_hex(0x2EA8FF), 0);
+    lv_obj_set_style_border_width(s_in_route_btn, 1, 0);
+    lv_obj_set_style_radius(s_in_route_btn, 10, 0);
+    lv_obj_set_style_shadow_width(s_in_route_btn, 0, 0);
+    lv_obj_add_event_cb(s_in_route_btn, on_in_route_clicked, LV_EVENT_CLICKED, nullptr);
+
+    s_in_route_lbl = lv_label_create(s_in_route_btn);
+    lv_label_set_text(s_in_route_lbl, "IN: I2S");
+    lv_obj_set_style_text_font(s_in_route_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_in_route_lbl, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_center(s_in_route_lbl);
+
     lv_obj_t *title = lv_label_create(header);
     lv_label_set_text(title, "ESP-NAM");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xF2F6FA), 0);
-    lv_obj_set_style_text_letter_space(title, 6, 0);
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_text_letter_space(title, 5, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, -6, 0);
+
+    s_out_route_btn = lv_button_create(header);
+    lv_obj_set_size(s_out_route_btn, 120, 38);
+    lv_obj_align(s_out_route_btn, LV_ALIGN_RIGHT_MID, -192, 0);
+    lv_obj_set_style_bg_color(s_out_route_btn, lv_color_hex(0x101318), 0);
+    lv_obj_set_style_bg_opa(s_out_route_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_out_route_btn, lv_color_hex(0x2EA8FF), 0);
+    lv_obj_set_style_border_width(s_out_route_btn, 1, 0);
+    lv_obj_set_style_radius(s_out_route_btn, 10, 0);
+    lv_obj_set_style_shadow_width(s_out_route_btn, 0, 0);
+    lv_obj_add_event_cb(s_out_route_btn, on_out_route_clicked, LV_EVENT_CLICKED, nullptr);
+
+    s_out_route_lbl = lv_label_create(s_out_route_btn);
+    lv_label_set_text(s_out_route_lbl, "OUT: I2S");
+    lv_obj_set_style_text_font(s_out_route_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_out_route_lbl, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_center(s_out_route_lbl);
 
     lv_obj_t *rate_pill = lv_obj_create(header);
-    lv_obj_set_size(rate_pill, 152, 38);
+    lv_obj_set_size(rate_pill, 132, 38);
     lv_obj_align(rate_pill, LV_ALIGN_RIGHT_MID, -52, 0);
     lv_obj_set_scrollable(rate_pill, false);
     lv_obj_set_style_bg_color(rate_pill, lv_color_hex(0x101318), 0);
@@ -1547,11 +1822,11 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_border_width(rate_pill, 1, 0);
     lv_obj_set_style_radius(rate_pill, 10, 0);
 
-    lv_obj_t *rate_lbl = lv_label_create(rate_pill);
-    lv_label_set_text(rate_lbl, "48k | 3.27 ms");
-    lv_obj_set_style_text_font(rate_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(rate_lbl, lv_color_hex(0x8A94A6), 0);
-    lv_obj_center(rate_lbl);
+    s_rate_lbl = lv_label_create(rate_pill);
+    lv_label_set_text(s_rate_lbl, "48k | 3.27 ms");
+    lv_obj_set_style_text_font(s_rate_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_rate_lbl, lv_color_hex(0x8A94A6), 0);
+    lv_obj_center(s_rate_lbl);
 
     lv_obj_t *gear_btn = create_bar_icon_btn(header, 44, 38, LV_SYMBOL_SETTINGS, on_settings_open_clicked);
     lv_obj_align(gear_btn, LV_ALIGN_RIGHT_MID, 0, 0);
@@ -1689,6 +1964,9 @@ void ui_init(lv_display_t *disp)
     build_settings_modal(scr);
 
     apply_bypass_visual(init_st.bypass);
+    uac_audio_status_t init_uac = {};
+    usb_audio_get_status(&init_uac);
+    update_route_pills(init_st, init_uac);
     update_nam_bar_state(init_st);
     update_ir_bar_state(init_st);
     lv_timer_create(ui_timer_cb, 33, nullptr);
