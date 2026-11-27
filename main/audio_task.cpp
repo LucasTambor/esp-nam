@@ -14,6 +14,7 @@
 #include "nam_amp.h"
 #include "nam_p4.h"
 #include "namb.h"
+#include "tone_eq.h"
 
 #include <atomic>
 #include <cmath>
@@ -36,11 +37,21 @@ static uint32_t s_wait_budget = 0;
 static std::atomic<uint32_t> s_gain_bits{0x3f800000u}; /* 1.0f */
 static std::atomic<uint32_t> s_gain_db_bits{0};
 static std::atomic<uint32_t> s_model_norm_db_bits{0};
+static std::atomic<uint32_t> s_model_norm_lin_bits{0x3f800000u};
 static std::atomic<uint32_t> s_output_trim_db_bits{0};
 static std::atomic<uint32_t> s_output_trim_lin_bits{0x3f800000u};
 static std::atomic<uint32_t> s_output_gain_bits{0x3f800000u};
 static std::atomic<uint32_t> s_bypass{0};
 static std::atomic<uint32_t> s_gate_enabled{1};
+
+static tone_eq_t *s_tone_eq = nullptr;
+static std::atomic<uint32_t> s_eq_enabled{1};
+static std::atomic<uint32_t> s_eq_bass_bits{0x40a00000u};   /* 5.0f */
+static std::atomic<uint32_t> s_eq_mid_bits{0x40a00000u};    /* 5.0f */
+static std::atomic<uint32_t> s_eq_treble_bits{0x40a00000u}; /* 5.0f */
+static std::atomic<uint32_t> s_eq_gen{1};
+static uint32_t s_applied_eq_gen = 0;
+static bool s_prev_eq_active = false;
 static std::atomic<uint32_t> s_gate_open_bits{0};
 static std::atomic<uint32_t> s_gate_close_bits{0};
 static std::atomic<uint32_t> s_gate_release_bits{0};
@@ -80,8 +91,8 @@ static std::atomic<uint32_t> s_stage_b_done{0};
 static std::atomic<uint32_t> s_fallback_job{0};
 
 static float s_stage_in[kFrames];
+alignas(16) static float s_job_out_f32[kFrames];
 static int16_t s_job_in[kSamples];
-static int16_t s_job_out[kSamples];
 
 static float bits_to_float(uint32_t bits)
 {
@@ -101,6 +112,7 @@ static void refresh_output_gain_linear(void)
 {
     const float norm_db = bits_to_float(s_model_norm_db_bits.load(std::memory_order_relaxed));
     const float trim_db = bits_to_float(s_output_trim_db_bits.load(std::memory_order_relaxed));
+    s_model_norm_lin_bits.store(float_to_bits(nam_amp_db_to_linear(norm_db)), std::memory_order_relaxed);
     s_output_trim_lin_bits.store(float_to_bits(nam_amp_db_to_linear(trim_db)), std::memory_order_relaxed);
     s_output_gain_bits.store(float_to_bits(nam_amp_db_to_linear(norm_db + trim_db)), std::memory_order_relaxed);
 }
@@ -353,6 +365,45 @@ void audio_task_set_gate(int enabled, float threshold_db, float release_ms)
     s_gate_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
 }
 
+void audio_task_set_eq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10)
+{
+    const float b = bass_0_10 < 0.0f ? 0.0f : (bass_0_10 > 10.0f ? 10.0f : bass_0_10);
+    const float m = mid_0_10 < 0.0f ? 0.0f : (mid_0_10 > 10.0f ? 10.0f : mid_0_10);
+    const float t = treble_0_10 < 0.0f ? 0.0f : (treble_0_10 > 10.0f ? 10.0f : treble_0_10);
+    s_eq_bass_bits.store(float_to_bits(b), std::memory_order_relaxed);
+    s_eq_mid_bits.store(float_to_bits(m), std::memory_order_relaxed);
+    s_eq_treble_bits.store(float_to_bits(t), std::memory_order_relaxed);
+    s_eq_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
+    s_eq_gen.fetch_add(1u, std::memory_order_release);
+}
+
+static void apply_post_eq_and_trim(float *mono, int16_t *out_pcm)
+{
+    const bool eq_on = s_eq_enabled.load(std::memory_order_relaxed) != 0;
+    if (s_tone_eq != nullptr) {
+        const uint32_t gen = s_eq_gen.load(std::memory_order_acquire);
+        if (gen != s_applied_eq_gen) {
+            (void)tone_eq_set_dials(s_tone_eq, bits_to_float(s_eq_bass_bits.load(std::memory_order_relaxed)),
+                                    bits_to_float(s_eq_mid_bits.load(std::memory_order_relaxed)),
+                                    bits_to_float(s_eq_treble_bits.load(std::memory_order_relaxed)));
+            s_applied_eq_gen = gen;
+        }
+        if (eq_on && !s_prev_eq_active) {
+            tone_eq_reset(s_tone_eq);
+        }
+        if (eq_on) {
+            tone_eq_process_f32(s_tone_eq, mono, kFrames);
+        }
+    }
+    s_prev_eq_active = eq_on;
+
+    const float trim_lin = bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+    for (int i = 0; i < kFrames; i++) {
+        mono[i] *= trim_lin;
+    }
+    pack_mono(mono, out_pcm);
+}
+
 void audio_task_reset_perf_stats(void)
 {
     s_cycles_max.store(0, std::memory_order_relaxed);
@@ -389,6 +440,10 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->gate_release_ms = bits_to_float(s_gate_release_ms_bits.load(std::memory_order_relaxed));
     out->gate_enabled = static_cast<int>(s_gate_enabled.load(std::memory_order_relaxed));
     out->gate_open = static_cast<int>(s_gate_is_open.load(std::memory_order_relaxed));
+    out->eq_enabled = static_cast<int>(s_eq_enabled.load(std::memory_order_relaxed));
+    out->eq_bass = bits_to_float(s_eq_bass_bits.load(std::memory_order_relaxed));
+    out->eq_mid = bits_to_float(s_eq_mid_bits.load(std::memory_order_relaxed));
+    out->eq_treble = bits_to_float(s_eq_treble_bits.load(std::memory_order_relaxed));
     out->bypass = static_cast<int>(s_bypass.load(std::memory_order_relaxed));
     out->output_nam = static_cast<int>(s_output_nam.load(std::memory_order_relaxed));
 
@@ -414,9 +469,9 @@ static void stage_b_task(void *arg)
             nam::DSP *dsp = s_dsp;
             uint32_t cycles = 0;
             if (dsp != nullptr) {
-                const int rc = nam_amp_process(*dsp, s_job_in, s_job_out, kFrames,
-                                               bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
-                                               bits_to_float(s_output_gain_bits.load(std::memory_order_relaxed)), &cycles);
+                const int rc = nam_amp_process_f32(
+                    *dsp, s_job_in, s_job_out_f32, kFrames, bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
+                    bits_to_float(s_model_norm_lin_bits.load(std::memory_order_relaxed)), &cycles);
                 if (rc != 0) {
                     s_io_errors.fetch_add(1, std::memory_order_relaxed);
                     cycles = 0;
@@ -490,18 +545,18 @@ static void audio_task(void *arg)
                 xTaskNotifyGive(s_stage_b_task);
 
                 if (wait_stage_b_and_help(s_wait_budget)) {
-                    memcpy(output, s_job_out, sizeof(output));
+                    float post_buf[kFrames];
+                    memcpy(post_buf, s_job_out_f32, sizeof(post_buf));
+                    apply_post_eq_and_trim(post_buf, output);
                     nam_ready = true;
                     s_nam_played.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     if (gated) {
-                        const float dry_gain =
-                            bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
-                            bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+                        const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
                         for (int i = 0; i < kFrames; i++) {
-                            s_stage_in[i] *= dry_gain;
+                            s_stage_in[i] *= in_gain;
                         }
-                        pack_mono(s_stage_in, output);
+                        apply_post_eq_and_trim(s_stage_in, output);
                     } else {
                         copy_left_to_dual_mono(input, output);
                     }
@@ -509,13 +564,11 @@ static void audio_task(void *arg)
                 }
             } else {
                 if (gated) {
-                    const float dry_gain =
-                        bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
-                        bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+                    const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
                     for (int i = 0; i < kFrames; i++) {
-                        s_stage_in[i] *= dry_gain;
+                        s_stage_in[i] *= in_gain;
                     }
-                    pack_mono(s_stage_in, output);
+                    apply_post_eq_and_trim(s_stage_in, output);
                 } else {
                     copy_left_to_dual_mono(input, output);
                 }
@@ -527,8 +580,7 @@ static void audio_task(void *arg)
             }
             s_stage_a_busy.store(0, std::memory_order_release);
         } else if (!bypass) {
-            const float gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
-                               bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+            const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
             for (int i = 0; i < kFrames; i++) {
                 s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
             }
@@ -538,13 +590,14 @@ static void audio_task(void *arg)
                 s_gate_is_open.store(1, std::memory_order_relaxed);
             }
             for (int i = 0; i < kFrames; i++) {
-                s_stage_in[i] *= gain;
+                s_stage_in[i] *= in_gain;
             }
-            pack_mono(s_stage_in, output);
+            apply_post_eq_and_trim(s_stage_in, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
+            s_prev_eq_active = false;
             s_gate_is_open.store(1, std::memory_order_relaxed);
             copy_left_to_dual_mono(input, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
@@ -595,6 +648,12 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
     audio_task_set_output_trim_db(0.0f);
     audio_task_set_bypass(1);
     audio_task_set_gate(1, -60.0f, 120.0f);
+    if (s_tone_eq == nullptr) {
+        if (tone_eq_open(BOARD_AUDIO_SAMPLE_RATE_HZ, &s_tone_eq) != ESP_OK) {
+            ESP_LOGE(TAG, "tone_eq_open failed");
+        }
+    }
+    audio_task_set_eq(1, 5.0f, 5.0f, 5.0f);
     nam::namb_set_parallel_fn(parallel_dispatch);
     nam_p4_set_parallel_runner(p4_parallel_runner);
     silence_idle_watchdog();

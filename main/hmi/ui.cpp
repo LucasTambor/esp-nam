@@ -7,6 +7,7 @@
 #include "esp_private/esp_clk.h"
 #include "model_store.h"
 #include "sdcard.h"
+#include "tone_eq.h"
 
 #include <cmath>
 #include <cstdint>
@@ -28,7 +29,9 @@ struct MeterColumn {
 struct KnobWidget {
     lv_obj_t *arc;
     lv_obj_t *val_label;
-    int default_half_db;
+    int default_step;
+    int step_tenths;
+    bool is_dial;
     int last_tenths;
     uint32_t last_tap_ms;
     void (*apply_tenths)(int tenths);
@@ -38,9 +41,14 @@ static MeterColumn s_in_meter = {};
 static MeterColumn s_out_meter = {};
 static KnobWidget s_input_knob = {};
 static KnobWidget s_thresh_knob = {};
+static KnobWidget s_bass_knob = {};
+static KnobWidget s_mid_knob = {};
+static KnobWidget s_treble_knob = {};
 static KnobWidget s_output_knob = {};
 static lv_obj_t *s_gate_switch = nullptr;
 static lv_obj_t *s_gate_state_lbl = nullptr;
+static lv_obj_t *s_eq_switch = nullptr;
+static lv_obj_t *s_eq_state_lbl = nullptr;
 static lv_obj_t *s_bypass_btn = nullptr;
 static lv_obj_t *s_bypass_title = nullptr;
 static lv_obj_t *s_sd_btn = nullptr;
@@ -70,6 +78,7 @@ static bool s_syncing_controls = false;
 static int s_last_bypass = -1;
 static int s_last_gate_en = -1;
 static int s_last_gate_state = -1;
+static int s_last_eq_en = -1;
 static char s_last_sd_text[64] = "";
 static char s_last_nam_text[192] = "";
 static char s_last_detail_text[224] = "";
@@ -179,35 +188,40 @@ static void update_meter(MeterColumn *m, float db)
     }
 }
 
-static void format_knob_db(lv_obj_t *lbl, int tenths)
+static void format_knob_value(const KnobWidget *kw, int tenths)
 {
-    const float db = static_cast<float>(tenths) * 0.1f;
-    char buf[24];
-    if (tenths > 0) {
-        snprintf(buf, sizeof(buf), "+%.1f dB", db);
-    } else {
-        snprintf(buf, sizeof(buf), "%.1f dB", db);
+    if (kw == nullptr || kw->val_label == nullptr) {
+        return;
     }
-    lv_label_set_text(lbl, buf);
+    const float val = static_cast<float>(tenths) * 0.1f;
+    char buf[24];
+    if (kw->is_dial) {
+        snprintf(buf, sizeof(buf), "%.1f", val);
+    } else if (tenths > 0) {
+        snprintf(buf, sizeof(buf), "+%.1f dB", val);
+    } else {
+        snprintf(buf, sizeof(buf), "%.1f dB", val);
+    }
+    lv_label_set_text(kw->val_label, buf);
 }
 
-static void sync_knob_from_db(KnobWidget *kw, float db)
+static void sync_knob_from_value(KnobWidget *kw, float val)
 {
-    if (kw == nullptr || kw->arc == nullptr) {
+    if (kw == nullptr || kw->arc == nullptr || kw->step_tenths <= 0) {
         return;
     }
     if (lv_obj_has_state(kw->arc, LV_STATE_PRESSED)) {
         return;
     }
-    const int tenths = static_cast<int>(lroundf(db * 10.0f));
+    const int tenths = static_cast<int>(lroundf(val * 10.0f));
     if (tenths == kw->last_tenths) {
         return;
     }
     kw->last_tenths = tenths;
     s_syncing_controls = true;
-    lv_arc_set_value(kw->arc, tenths / 5);
+    lv_arc_set_value(kw->arc, tenths / kw->step_tenths);
     s_syncing_controls = false;
-    format_knob_db(kw->val_label, tenths);
+    format_knob_value(kw, tenths);
 }
 
 static constexpr uint32_t kDoubleTapWindowMs = 450;
@@ -215,7 +229,7 @@ static constexpr uint32_t kDoubleTapWindowMs = 450;
 static void apply_input_tenths(int tenths)
 {
     s_input_knob.last_tenths = tenths;
-    format_knob_db(s_input_knob.val_label, tenths);
+    format_knob_value(&s_input_knob, tenths);
     const float db = static_cast<float>(tenths) * 0.1f;
     audio_task_set_input_gain_db(db);
     dsp_settings_UpdateInputGain(db);
@@ -224,7 +238,7 @@ static void apply_input_tenths(int tenths)
 static void apply_thresh_tenths(int tenths)
 {
     s_thresh_knob.last_tenths = tenths;
-    format_knob_db(s_thresh_knob.val_label, tenths);
+    format_knob_value(&s_thresh_knob, tenths);
     const float db = static_cast<float>(tenths) * 0.1f;
 
     audio_task_stats st = {};
@@ -233,10 +247,42 @@ static void apply_thresh_tenths(int tenths)
     dsp_settings_UpdateGate(st.gate_enabled, db, st.gate_release_ms);
 }
 
+static void push_eq_from_knobs(void)
+{
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    const float bass = static_cast<float>(s_bass_knob.last_tenths) * 0.1f;
+    const float mid = static_cast<float>(s_mid_knob.last_tenths) * 0.1f;
+    const float treble = static_cast<float>(s_treble_knob.last_tenths) * 0.1f;
+    audio_task_set_eq(st.eq_enabled, bass, mid, treble);
+    dsp_settings_UpdateEq(st.eq_enabled, bass, mid, treble);
+}
+
+static void apply_bass_tenths(int tenths)
+{
+    s_bass_knob.last_tenths = tenths;
+    format_knob_value(&s_bass_knob, tenths);
+    push_eq_from_knobs();
+}
+
+static void apply_mid_tenths(int tenths)
+{
+    s_mid_knob.last_tenths = tenths;
+    format_knob_value(&s_mid_knob, tenths);
+    push_eq_from_knobs();
+}
+
+static void apply_treble_tenths(int tenths)
+{
+    s_treble_knob.last_tenths = tenths;
+    format_knob_value(&s_treble_knob, tenths);
+    push_eq_from_knobs();
+}
+
 static void apply_output_tenths(int tenths)
 {
     s_output_knob.last_tenths = tenths;
-    format_knob_db(s_output_knob.val_label, tenths);
+    format_knob_value(&s_output_knob, tenths);
     const float db = static_cast<float>(tenths) * 0.1f;
     audio_task_set_output_trim_db(db);
     dsp_settings_UpdateOutputTrim(db);
@@ -248,9 +294,9 @@ static void reset_knob_to_default(KnobWidget *kw)
         return;
     }
     s_syncing_controls = true;
-    lv_arc_set_value(kw->arc, kw->default_half_db);
+    lv_arc_set_value(kw->arc, kw->default_step);
     s_syncing_controls = false;
-    kw->apply_tenths(kw->default_half_db * 5);
+    kw->apply_tenths(kw->default_step * kw->step_tenths);
 }
 
 static void on_knob_arc_changed(lv_event_t *e)
@@ -263,7 +309,7 @@ static void on_knob_arc_changed(lv_event_t *e)
         return;
     }
     lv_obj_t *arc = lv_event_get_target_obj(e);
-    kw->apply_tenths(static_cast<int>(lv_arc_get_value(arc)) * 5);
+    kw->apply_tenths(static_cast<int>(lv_arc_get_value(arc)) * kw->step_tenths);
 }
 
 static void on_knob_arc_double_clicked(lv_event_t *e)
@@ -302,32 +348,63 @@ static void on_gate_switch_changed(lv_event_t *e)
     dsp_settings_UpdateGate(enabled, st.gate_threshold_db, st.gate_release_ms);
 }
 
-static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, int min_half_db, int max_half_db,
-                              int default_half_db, int init_half_db, void (*apply_fn)(int tenths), KnobWidget *out)
+static void update_eq_state_badge(int enabled)
+{
+    if (s_eq_state_lbl == nullptr) {
+        return;
+    }
+    if (enabled != 0) {
+        lv_label_set_text(s_eq_state_lbl, "ON");
+        lv_obj_set_style_text_color(s_eq_state_lbl, lv_color_hex(0x48D597), 0);
+    } else {
+        lv_label_set_text(s_eq_state_lbl, "OFF");
+        lv_obj_set_style_text_color(s_eq_state_lbl, lv_color_hex(0x6E7C94), 0);
+    }
+}
+
+static void on_eq_switch_changed(lv_event_t *e)
+{
+    if (s_syncing_controls) {
+        return;
+    }
+    lv_obj_t *sw = lv_event_get_target_obj(e);
+    const int enabled = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0;
+    s_last_eq_en = enabled;
+    update_eq_state_badge(enabled);
+
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    audio_task_set_eq(enabled, st.eq_bass, st.eq_mid, st.eq_treble);
+    dsp_settings_UpdateEq(enabled, st.eq_bass, st.eq_mid, st.eq_treble);
+}
+
+static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, int min_step, int max_step,
+                              int default_step, int init_step, int step_tenths, bool is_dial,
+                              void (*apply_fn)(int tenths), KnobWidget *out)
 {
     lv_obj_t *cell = lv_obj_create(parent);
-    lv_obj_set_size(cell, 184, 178);
-    lv_obj_align(cell, LV_ALIGN_TOP_MID, x_offset, 10);
+    lv_obj_set_size(cell, 128, 170);
+    lv_obj_align(cell, LV_ALIGN_TOP_MID, x_offset, 8);
     lv_obj_set_scrollable(cell, false);
     lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(cell, 0, 0);
     lv_obj_set_style_pad_all(cell, 0, 0);
 
     lv_obj_t *arc = lv_arc_create(cell);
-    lv_obj_set_size(arc, 114, 114);
+    lv_obj_set_size(arc, 102, 102);
     lv_obj_align(arc, LV_ALIGN_TOP_MID, 0, 2);
     lv_arc_set_rotation(arc, 135);
     lv_arc_set_bg_angles(arc, 0, 270);
-    lv_arc_set_range(arc, min_half_db, max_half_db);
-    lv_arc_set_value(arc, init_half_db);
-    lv_obj_set_ext_click_area(arc, 14);
+    lv_arc_set_range(arc, min_step, max_step);
+    lv_arc_set_value(arc, init_step);
+    lv_obj_set_ext_click_area(arc, 10);
 
     /* Outer dark track + glowing blue halo indicator */
-    lv_obj_set_style_arc_width(arc, 8, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, 7, LV_PART_MAIN);
     lv_obj_set_style_arc_color(arc, lv_color_hex(0x1E2533), LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
 
-    lv_obj_set_style_arc_width(arc, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(arc, 7, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(arc, lv_color_hex(0x2EA8FF), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
 
@@ -338,8 +415,8 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
 
     /* Matte-black rotary cap inside the halo (double-tap resets knob to default) */
     lv_obj_t *cap = lv_obj_create(cell);
-    lv_obj_set_size(cap, 78, 78);
-    lv_obj_align(cap, LV_ALIGN_TOP_MID, 0, 20);
+    lv_obj_set_size(cap, 70, 70);
+    lv_obj_align(cap, LV_ALIGN_TOP_MID, 0, 18);
     lv_obj_set_scrollable(cap, false);
     lv_obj_set_clickable(cap, true);
     lv_obj_set_style_bg_color(cap, lv_color_hex(0x181C24), 0);
@@ -350,10 +427,10 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_obj_set_style_radius(cap, LV_RADIUS_CIRCLE, 0);
     lv_obj_add_event_cb(cap, on_knob_tap_target_clicked, LV_EVENT_CLICKED, out);
 
-    /* Label hit zone so double-tapping the title or dB text also resets to default */
+    /* Label hit zone so double-tapping the title or readout also resets to default */
     lv_obj_t *lbl_hit = lv_obj_create(cell);
-    lv_obj_set_size(lbl_hit, 150, 52);
-    lv_obj_align(lbl_hit, LV_ALIGN_TOP_MID, 0, 122);
+    lv_obj_set_size(lbl_hit, 124, 52);
+    lv_obj_align(lbl_hit, LV_ALIGN_TOP_MID, 0, 112);
     lv_obj_set_scrollable(lbl_hit, false);
     lv_obj_set_clickable(lbl_hit, true);
     lv_obj_set_style_bg_opa(lbl_hit, LV_OPA_TRANSP, 0);
@@ -365,20 +442,22 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_label_set_text(title, name);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xD8E2F0), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 126);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 114);
 
     lv_obj_t *val = lv_label_create(cell);
     lv_obj_set_style_text_font(val, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(val, lv_color_hex(0x5CC8FF), 0);
-    lv_obj_align(val, LV_ALIGN_TOP_MID, 0, 150);
+    lv_obj_align(val, LV_ALIGN_TOP_MID, 0, 138);
 
     out->arc = arc;
     out->val_label = val;
-    out->default_half_db = default_half_db;
-    out->last_tenths = init_half_db * 5;
+    out->default_step = default_step;
+    out->step_tenths = step_tenths;
+    out->is_dial = is_dial;
+    out->last_tenths = init_step * step_tenths;
     out->last_tap_ms = 0;
     out->apply_tenths = apply_fn;
-    format_knob_db(val, out->last_tenths);
+    format_knob_value(out, out->last_tenths);
 }
 
 static void apply_bypass_visual(int bypass)
@@ -708,11 +787,12 @@ static void update_settings_modal_text(const audio_task_stats &stats)
         snprintf(cal_line, sizeof(cal_line), "Status: Idle (no model loaded)");
     }
 
-    char body[768];
+    char body[896];
     snprintf(body, sizeof(body),
              "Active Engine:      %s   |   PIE Self-Test: %s (max diff %d LSB)\n"
              "Active Model:       %s\n"
-             "%s\n\n"
+             "%s\n"
+             "3-Band EQ:          %s   |   Bass %.1f (%+.1f dB)  Mid %.1f (%+.1f dB)  Treble %.1f (%+.1f dB)\n\n"
              "Block Processing:   %.3f ms mean  (%.3f ms peak)  /  1.333 ms budget\n"
              "Silicon Cycles:     %lu mean  |  %lu max  |  %lu budget  @  %lu MHz\n"
              "Total Latency:      %.2f ms  (2.67 ms I2S DMA  +  0.60 ms ES8388)\n\n"
@@ -720,7 +800,9 @@ static void update_settings_modal_text(const audio_task_stats &stats)
              "Block Counters:     Played %lu   |   Missed %lu   |   I2S IO Errors %lu\n"
              "Free Memory:        Internal SRAM %.1f KB   |   Hex PSRAM %.1f MB",
              info.engine, info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff,
-             info.loading ? info.pending_name : info.name, cal_line, proc_ms, max_ms,
+             info.loading ? info.pending_name : info.name, cal_line, stats.eq_enabled ? "ON" : "OFF", stats.eq_bass,
+             tone_eq_dial_to_db(stats.eq_bass), stats.eq_mid, tone_eq_dial_to_db(stats.eq_mid), stats.eq_treble,
+             tone_eq_dial_to_db(stats.eq_treble), proc_ms, max_ms,
              static_cast<unsigned long>(stats.cycles_mean), static_cast<unsigned long>(stats.cycles_max),
              static_cast<unsigned long>(stats.budget_cycles), static_cast<unsigned long>(cpu_hz / 1000000u),
              total_lat_ms, stats.cpu0_busy_pct, stats.cpu1_busy_pct, static_cast<unsigned long>(stats.nam_played),
@@ -781,15 +863,27 @@ static void ui_timer_cb(lv_timer_t *timer)
     update_meter(&s_out_meter, stats.output_peak_db);
     apply_bypass_visual(stats.bypass);
 
-    sync_knob_from_db(&s_input_knob, stats.input_gain_db);
-    sync_knob_from_db(&s_thresh_knob, stats.gate_threshold_db);
-    sync_knob_from_db(&s_output_knob, stats.output_trim_db);
+    sync_knob_from_value(&s_input_knob, stats.input_gain_db);
+    sync_knob_from_value(&s_thresh_knob, stats.gate_threshold_db);
+    sync_knob_from_value(&s_bass_knob, stats.eq_bass);
+    sync_knob_from_value(&s_mid_knob, stats.eq_mid);
+    sync_knob_from_value(&s_treble_knob, stats.eq_treble);
+    sync_knob_from_value(&s_output_knob, stats.output_trim_db);
 
     if (stats.gate_enabled != s_last_gate_en && !lv_obj_has_state(s_gate_switch, LV_STATE_PRESSED)) {
         s_last_gate_en = stats.gate_enabled;
         s_syncing_controls = true;
         lv_obj_set_checked(s_gate_switch, stats.gate_enabled != 0);
         s_syncing_controls = false;
+    }
+
+    if (stats.eq_enabled != s_last_eq_en && s_eq_switch != nullptr &&
+        !lv_obj_has_state(s_eq_switch, LV_STATE_PRESSED)) {
+        s_last_eq_en = stats.eq_enabled;
+        s_syncing_controls = true;
+        lv_obj_set_checked(s_eq_switch, stats.eq_enabled != 0);
+        s_syncing_controls = false;
+        update_eq_state_badge(stats.eq_enabled);
     }
 
     const int gate_vis = (stats.gate_enabled == 0) ? 0 : (stats.gate_open ? 2 : 1);
@@ -1168,7 +1262,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_t *gear_btn = create_bar_icon_btn(header, 44, 40, LV_SYMBOL_SETTINGS, on_settings_open_clicked);
     lv_obj_align(gear_btn, LV_ALIGN_RIGHT_MID, 0, 0);
 
-    /* Main control well: Input, Threshold, Output knobs + Noise Gate switch + Bypass */
+    /* Main control well: 6 rotary knobs + Noise Gate & EQ switches + Bypass */
     lv_obj_t *well = lv_obj_create(rack);
     lv_obj_set_pos(well, 0, 62);
     lv_obj_set_size(well, 806, 376);
@@ -1182,16 +1276,23 @@ void ui_init(lv_display_t *disp)
 
     const int init_in = static_cast<int>(lroundf(init_st.input_gain_db * 2.0f));
     const int init_thr = static_cast<int>(lroundf(init_st.gate_threshold_db * 2.0f));
+    const int init_bass = static_cast<int>(lroundf(init_st.eq_bass * 10.0f));
+    const int init_mid = static_cast<int>(lroundf(init_st.eq_mid * 10.0f));
+    const int init_treble = static_cast<int>(lroundf(init_st.eq_treble * 10.0f));
     const int init_out = static_cast<int>(lroundf(init_st.output_trim_db * 2.0f));
 
-    build_rotary_knob(well, -236, "Input", -40, 40, 0, init_in, apply_input_tenths, &s_input_knob);
-    build_rotary_knob(well, 0, "Threshold", -160, -40, -120, init_thr, apply_thresh_tenths, &s_thresh_knob);
-    build_rotary_knob(well, 236, "Output", -40, 40, 0, init_out, apply_output_tenths, &s_output_knob);
+    build_rotary_knob(well, -320, "Input", -40, 40, 0, init_in, 5, false, apply_input_tenths, &s_input_knob);
+    build_rotary_knob(well, -192, "Threshold", -160, -40, -120, init_thr, 5, false, apply_thresh_tenths,
+                      &s_thresh_knob);
+    build_rotary_knob(well, -64, "Bass", 0, 100, 50, init_bass, 1, true, apply_bass_tenths, &s_bass_knob);
+    build_rotary_knob(well, 64, "Middle", 0, 100, 50, init_mid, 1, true, apply_mid_tenths, &s_mid_knob);
+    build_rotary_knob(well, 192, "Treble", 0, 100, 50, init_treble, 1, true, apply_treble_tenths, &s_treble_knob);
+    build_rotary_knob(well, 320, "Output", -40, 40, 0, init_out, 5, false, apply_output_tenths, &s_output_knob);
 
-    /* Switch row below knobs: Noise Gate switch + Active/Bypass toggle */
+    /* Switch row below knobs: Noise Gate switch + EQ switch + Active/Bypass toggle */
     lv_obj_t *gate_box = lv_obj_create(well);
-    lv_obj_set_size(gate_box, 260, 48);
-    lv_obj_align(gate_box, LV_ALIGN_TOP_MID, -142, 200);
+    lv_obj_set_size(gate_box, 250, 48);
+    lv_obj_align(gate_box, LV_ALIGN_TOP_MID, -256, 198);
     lv_obj_set_scrollable(gate_box, false);
     lv_obj_set_style_bg_color(gate_box, lv_color_hex(0x171C26), 0);
     lv_obj_set_style_bg_opa(gate_box, LV_OPA_COVER, 0);
@@ -1213,7 +1314,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_color(s_gate_state_lbl, lv_color_hex(0x48D597), 0);
 
     s_gate_switch = lv_switch_create(gate_box);
-    lv_obj_set_size(s_gate_switch, 56, 28);
+    lv_obj_set_size(s_gate_switch, 54, 28);
     lv_obj_set_style_bg_color(s_gate_switch, lv_color_hex(0x252D3D), LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_gate_switch, lv_color_hex(0x2EA8FF),
                               static_cast<lv_style_selector_t>(LV_PART_INDICATOR) |
@@ -1222,9 +1323,43 @@ void ui_init(lv_display_t *disp)
     s_last_gate_en = init_st.gate_enabled;
     lv_obj_add_event_cb(s_gate_switch, on_gate_switch_changed, LV_EVENT_VALUE_CHANGED, nullptr);
 
+    lv_obj_t *eq_box = lv_obj_create(well);
+    lv_obj_set_size(eq_box, 220, 48);
+    lv_obj_align(eq_box, LV_ALIGN_TOP_MID, -6, 198);
+    lv_obj_set_scrollable(eq_box, false);
+    lv_obj_set_style_bg_color(eq_box, lv_color_hex(0x171C26), 0);
+    lv_obj_set_style_bg_opa(eq_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(eq_box, lv_color_hex(0x283142), 0);
+    lv_obj_set_style_border_width(eq_box, 1, 0);
+    lv_obj_set_style_radius(eq_box, 12, 0);
+    lv_obj_set_style_pad_hor(eq_box, 14, 0);
+    lv_obj_set_flex_flow(eq_box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(eq_box, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *eq_lbl = lv_label_create(eq_box);
+    lv_label_set_text(eq_lbl, "EQ");
+    lv_obj_set_style_text_font(eq_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(eq_lbl, lv_color_hex(0xD8E2F0), 0);
+
+    s_eq_state_lbl = lv_label_create(eq_box);
+    lv_label_set_text(s_eq_state_lbl, init_st.eq_enabled ? "ON" : "OFF");
+    lv_obj_set_style_text_font(s_eq_state_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_eq_state_lbl,
+                                init_st.eq_enabled ? lv_color_hex(0x48D597) : lv_color_hex(0x6E7C94), 0);
+
+    s_eq_switch = lv_switch_create(eq_box);
+    lv_obj_set_size(s_eq_switch, 54, 28);
+    lv_obj_set_style_bg_color(s_eq_switch, lv_color_hex(0x252D3D), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_eq_switch, lv_color_hex(0x2EA8FF),
+                              static_cast<lv_style_selector_t>(LV_PART_INDICATOR) |
+                                  static_cast<lv_style_selector_t>(LV_STATE_CHECKED));
+    lv_obj_set_checked(s_eq_switch, init_st.eq_enabled != 0);
+    s_last_eq_en = init_st.eq_enabled;
+    lv_obj_add_event_cb(s_eq_switch, on_eq_switch_changed, LV_EVENT_VALUE_CHANGED, nullptr);
+
     s_bypass_btn = lv_button_create(well);
-    lv_obj_set_size(s_bypass_btn, 226, 48);
-    lv_obj_align(s_bypass_btn, LV_ALIGN_TOP_MID, 142, 200);
+    lv_obj_set_size(s_bypass_btn, 250, 48);
+    lv_obj_align(s_bypass_btn, LV_ALIGN_TOP_MID, 244, 198);
     lv_obj_set_style_bg_color(s_bypass_btn, lv_color_hex(0x232936), 0);
     lv_obj_set_style_bg_opa(s_bypass_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_bypass_btn, lv_color_hex(0x6E7C94), 0);

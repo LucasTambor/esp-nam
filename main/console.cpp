@@ -5,6 +5,7 @@
 #include "dsp_settings.h"
 #include "model_store.h"
 #include "sdcard.h"
+#include "tone_eq.h"
 
 #include "esp_console.h"
 #include "esp_err.h"
@@ -188,6 +189,64 @@ static int cmd_slim(int argc, char **argv)
     return model_store_set_slim_sync(val);
 }
 
+static void print_eq_status(int enabled, float bass, float mid, float treble)
+{
+    printf("eq %s  bass %.1f (%+.1f dB @ %d Hz)  mid %.1f (%+.1f dB @ %d Hz)  treble %.1f (%+.1f dB @ %d Hz)\n",
+           enabled ? "on" : "off", bass, tone_eq_dial_to_db(bass), TONE_EQ_BASS_FC_HZ, mid, tone_eq_dial_to_db(mid),
+           TONE_EQ_MID_FC_HZ, treble, tone_eq_dial_to_db(treble), TONE_EQ_TREBLE_FC_HZ);
+}
+
+static int cmd_eq(int argc, char **argv)
+{
+    audio_task_stats stats = {};
+    audio_task_copy_stats(&stats);
+    if (argc == 1) {
+        print_eq_status(stats.eq_enabled, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+        return 0;
+    }
+    if (argc == 2) {
+        if (strcasecmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+            audio_task_set_eq(1, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            dsp_settings_UpdateEq(1, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            print_eq_status(1, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            return 0;
+        }
+        if (strcasecmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+            audio_task_set_eq(0, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            dsp_settings_UpdateEq(0, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            print_eq_status(0, stats.eq_bass, stats.eq_mid, stats.eq_treble);
+            return 0;
+        }
+        if (strcasecmp(argv[1], "flat") == 0 || strcasecmp(argv[1], "reset") == 0) {
+            audio_task_set_eq(stats.eq_enabled, 5.0f, 5.0f, 5.0f);
+            dsp_settings_UpdateEq(stats.eq_enabled, 5.0f, 5.0f, 5.0f);
+            print_eq_status(stats.eq_enabled, 5.0f, 5.0f, 5.0f);
+            return 0;
+        }
+        printf("eq [<bass 0..10> <mid 0..10> <treble 0..10> | flat | on | off]\n");
+        return 1;
+    }
+    if (argc == 4) {
+        char *eb = nullptr;
+        char *em = nullptr;
+        char *et = nullptr;
+        const float bass = strtof(argv[1], &eb);
+        const float mid = strtof(argv[2], &em);
+        const float treble = strtof(argv[3], &et);
+        if (eb == argv[1] || em == argv[2] || et == argv[3] || bass < 0.0f || bass > 10.0f || mid < 0.0f ||
+            mid > 10.0f || treble < 0.0f || treble > 10.0f) {
+            printf("eq dials must be in 0.0 to 10.0 (5.0 = 0.0 dB flat)\n");
+            return 1;
+        }
+        audio_task_set_eq(1, bass, mid, treble);
+        dsp_settings_UpdateEq(1, bass, mid, treble);
+        print_eq_status(1, bass, mid, treble);
+        return 0;
+    }
+    printf("eq [<bass 0..10> <mid 0..10> <treble 0..10> | flat | on | off]\n");
+    return 1;
+}
+
 static int cmd_stats(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "reset") == 0) {
@@ -237,6 +296,10 @@ static int cmd_stats(int argc, char **argv)
     printf("gate_db %.1f\n", stats.gate_threshold_db);
     printf("gate_release_ms %.0f\n", stats.gate_release_ms);
     printf("gate_open %d\n", stats.gate_open);
+    printf("eq_enabled %d\n", stats.eq_enabled);
+    printf("eq_bass %.1f\n", stats.eq_bass);
+    printf("eq_mid %.1f\n", stats.eq_mid);
+    printf("eq_treble %.1f\n", stats.eq_treble);
     printf("bypass %d\n", stats.bypass);
     printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
@@ -336,6 +399,15 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t eq = {
+        .command = "eq",
+        .help = "Post-NAM 3-band EQ (esp_ae_eq). Dials 0.0..10.0 (-12..+12 dB, 5.0=flat, saved in NVS)",
+        .hint = "[<bass> <mid> <treble> | flat | on | off]",
+        .func = cmd_eq,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     const esp_console_cmd_t slim = {
         .command = "slim",
         .help = "SlimmableContainer submodel size: 'lite' (0.0, 3ch) or 'full' (1.0, 8ch)",
@@ -384,6 +456,7 @@ void console_start(void)
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&eq));
     ESP_ERROR_CHECK(esp_console_cmd_register(&slim));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));

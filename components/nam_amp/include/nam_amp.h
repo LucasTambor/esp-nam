@@ -13,6 +13,10 @@ float nam_amp_db_to_linear(float db);
 /* Reset DSP buffers and cooperatively prewarm in block_frames chunks outside real-time audio. */
 void nam_amp_prepare(nam::DSP &dsp, double sample_rate_hz, int block_frames, void (*yield_fn)(void));
 
+/* One stereo int16 block -> normalized float mono block (post-DSP, pre-EQ/IR/trim). */
+int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mono_out, int frames, float input_gain_lin,
+                        float norm_gain_lin, uint32_t *cycles);
+
 /* One stereo int16 block. Left sample is the NAM input. Both outputs carry the mono result.
  * No logging, no heap. */
 int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *output, int frames, float input_gain_lin,

@@ -15,6 +15,7 @@ idf_component_register(
         nam_amp
         nam_p4
         namb
+        tone_eq
         es8388_audio
         audio_module
         console

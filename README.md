@@ -57,16 +57,20 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Exit `idf.py monitor` with `Ctrl+]`.
 
-## ESP-NAM Touchscreen HMI (M5)
+## ESP-NAM Touchscreen HMI (M6)
 
-- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` result, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
+- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` result, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), 3-band EQ status (`ON`/`OFF` + `Bass`/`Mid`/`Treble` dials and dB gains), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
 - **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
-- **Rotary Arc Knobs** (`0.5 dB` touch steps, double-tap to reset to default, persisted in NVS):
-  - **`Input`** (`-20.0` to `+20.0` dB, default `0.0` dB): Pre-model input drive.
-  - **`Threshold`** (`-80.0` to `-20.0` dB, default `-60.0` dB): Input noise gate open threshold (`6 dB` close hysteresis).
-  - **`Output`** (`-20.0` to `+20.0` dB, default `0.0` dB): Post-model output trim added on top of automatic `-18 dBFS` loudness normalization.
+- **6 Rotary Arc Knobs** (double-tap any knob cap or label to reset to default, persisted in NVS):
+  - **`Input`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Pre-model input drive.
+  - **`Threshold`** (`-80.0` to `-20.0` dB, `0.5 dB` steps, default `-60.0` dB): Input noise gate open threshold (`6 dB` close hysteresis).
+  - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `100 Hz` Low-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Middle`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `800 Hz` Peaking (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Treble`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `3200 Hz` High-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Output`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Post-EQ output trim added on top of automatic `-18 dBFS` loudness normalization.
 - **`Noise Gate` Switch & State Badge**: Enables/disables the pre-NAM envelope noise gate (`OPEN` / `MUTED` / `OFF`) and persists in NVS.
-- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + Output Gain chain (`ACTIVE CHAIN`).
+- **`EQ` Switch & State Badge**: Enables/disables the post-NAM 3-band tone stack (`esp_ae_eq`, `ON` / `OFF`) and persists in NVS.
+- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + 3-Band EQ + Output Gain chain (`ACTIVE CHAIN`).
 - **NAM Model Selector Bar** (bottom row):
   - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active model (`nam/model` in NVS).
@@ -81,7 +85,8 @@ Exit `idf.py monitor` with `Ctrl+]`.
 - `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB, persisted in NVS).
 - `outgain` / `outgain <dB>`: Query or set user output trim (`-20.0` to `20.0` dB added to loudness normalization, persisted in NVS).
 - `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release, persisted in NVS).
-- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + Gain chain).
+- `eq` / `eq <bass> <mid> <treble>` / `eq flat` / `eq on` / `eq off`: Query or configure the post-NAM 3-band EQ (`0.0` to `10.0` dials -> `-12.0` to `+12.0` dB at `100 Hz` / `800 Hz` / `3200 Hz`, `5.0` = `0.0` dB flat, persisted in NVS).
+- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + EQ + Gain chain).
 - `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback.
 - `sd`: Mount microSD card at `/sdcard` and print capacity, free space, and root directory files.
 - `stats` / `stats reset`: Print (or reset) cycle counters, `process_ms`, `nam_played`, `missed`, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.

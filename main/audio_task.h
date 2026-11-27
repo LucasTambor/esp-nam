@@ -26,6 +26,10 @@ struct audio_task_stats {
     float gate_release_ms;
     int gate_enabled;
     int gate_open;
+    int eq_enabled;
+    float eq_bass;
+    float eq_mid;
+    float eq_treble;
     int bypass;
     int output_nam;
     int cpu0_busy_pct;
@@ -38,6 +42,8 @@ void audio_task_set_output_trim_db(float db);
 void audio_task_set_bypass(int bypass);
 /* Threshold is the open level. Close sits 6 dB lower. Release is the gain slew. */
 void audio_task_set_gate(int enabled, float threshold_db, float release_ms);
+/* 3-band EQ: 0.0..10.0 maps linearly to -12..+12 dB (5.0 flat). */
+void audio_task_set_eq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10);
 void audio_task_reset_perf_stats(void);
 void audio_task_copy_stats(audio_task_stats *out);
 
@@ -45,5 +51,5 @@ void audio_task_copy_stats(audio_task_stats *out);
  * The DAC keeps the input copy. Returns false if that wait exceeds 2 s. */
 bool audio_task_hold_nam(void);
 
-/* Publish a float-DSP model with its loudness normalization gain (dB). */
+/* Publish a DSP model with its loudness normalization gain (dB). */
 void audio_task_release_nam(nam::DSP *dsp, float model_norm_db);

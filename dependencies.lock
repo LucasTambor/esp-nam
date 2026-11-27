@@ -75,6 +75,17 @@ dependencies:
     targets:
     - esp32p4
     version: 5.2.3
+  espressif/esp_audio_effects:
+    component_hash: 93d14a226329ee4e6b3ccf6c6c49efdff563e03ab80df3ae21281c89d1ea02cc
+    dependencies:
+    - name: espressif/gmf_fft
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.1
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.4.5
   espressif/esp_cam_sensor:
     component_hash: 902c305b77f7c42b60fff5a084e397694f8a3fd6e6b72299996a7c856666e983
     dependencies:
@@ -392,6 +403,13 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 2.15.0
+  espressif/gmf_fft:
+    component_hash: de42f5953b90989ca6588bacd69b0908c7265f4f1eaea8b1d3f163e705661bd4
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.1.0
   espressif/knob:
     component_hash: b56694054cd34a683ac2a6f3661963ba00b1dab741a4f3bb59ed6666cbc9f3fb
     dependencies:
@@ -518,9 +536,10 @@ dependencies:
 direct_dependencies:
 - espressif/esp-dsp
 - espressif/esp32_p4_function_ev_board_noglib
+- espressif/esp_audio_effects
 - espressif/esp_lvgl_adapter
 - idf
 - lvgl/lvgl
-manifest_hash: 3389b42a5328564f171d46c526d0d2d625e4198df6d69fc44e68249894b48513
+manifest_hash: 20d813853ae0e8266e96b97654184f7fc16853934a3db5d821477be8d32b02f9
 target: esp32p4
 version: 3.0.0

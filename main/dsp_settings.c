@@ -21,6 +21,10 @@ static dsp_settings_t s_cur = {
     .gate_release_ms = 120.0f,
     .gate_enabled = 1,
     .slim_value = 1.0f,
+    .eq_enabled = 1,
+    .eq_bass = 5.0f,
+    .eq_mid = 5.0f,
+    .eq_treble = 5.0f,
 };
 
 static float clampf_range(float v, float lo, float hi)
@@ -53,6 +57,10 @@ static void flush_worker(void *arg)
         (void)nvs_set_i32(h, "gate_rel_ms", (int32_t)lroundf(snap.gate_release_ms));
         (void)nvs_set_u8(h, "gate_en", snap.gate_enabled ? 1u : 0u);
         (void)nvs_set_u8(h, "slim_v5", (uint8_t)lroundf(clampf_range(snap.slim_value, 0.0f, 1.0f) * 100.0f));
+        (void)nvs_set_u8(h, "eq_en", snap.eq_enabled ? 1u : 0u);
+        (void)nvs_set_i32(h, "eq_bass_t", (int32_t)lroundf(snap.eq_bass * 10.0f));
+        (void)nvs_set_i32(h, "eq_mid_t", (int32_t)lroundf(snap.eq_mid * 10.0f));
+        (void)nvs_set_i32(h, "eq_treb_t", (int32_t)lroundf(snap.eq_treble * 10.0f));
         (void)nvs_commit(h);
         nvs_close(h);
     }
@@ -86,6 +94,18 @@ void dsp_settings_init(dsp_settings_t *out_initial)
         if (nvs_get_u8(h, "slim_v5", &v8) == ESP_OK && v8 <= 100) {
             s_cur.slim_value = (float)v8 * 0.01f;
         }
+        if (nvs_get_u8(h, "eq_en", &v8) == ESP_OK) {
+            s_cur.eq_enabled = v8 ? 1 : 0;
+        }
+        if (nvs_get_i32(h, "eq_bass_t", &v32) == ESP_OK) {
+            s_cur.eq_bass = clampf_range((float)v32 * 0.1f, 0.0f, 10.0f);
+        }
+        if (nvs_get_i32(h, "eq_mid_t", &v32) == ESP_OK) {
+            s_cur.eq_mid = clampf_range((float)v32 * 0.1f, 0.0f, 10.0f);
+        }
+        if (nvs_get_i32(h, "eq_treb_t", &v32) == ESP_OK) {
+            s_cur.eq_treble = clampf_range((float)v32 * 0.1f, 0.0f, 10.0f);
+        }
         nvs_close(h);
     }
 
@@ -94,7 +114,6 @@ void dsp_settings_init(dsp_settings_t *out_initial)
     }
 
     if (s_flush_task == NULL) {
-        /* Lowest priority (1) on Core 0 so NVS flash commits never preempt audio or LVGL. */
         xTaskCreatePinnedToCore(flush_worker, "nvs_flush", 3072, NULL, 1, &s_flush_task, 0);
     }
 }
@@ -148,6 +167,20 @@ void dsp_settings_UpdateSlim(float slim_value)
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cur.slim_value = clampf_range(slim_value, 0.0f, 1.0f);
+    xSemaphoreGive(s_lock);
+    notify_flush();
+}
+
+void dsp_settings_UpdateEq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cur.eq_enabled = enabled ? 1 : 0;
+    s_cur.eq_bass = clampf_range(bass_0_10, 0.0f, 10.0f);
+    s_cur.eq_mid = clampf_range(mid_0_10, 0.0f, 10.0f);
+    s_cur.eq_treble = clampf_range(treble_0_10, 0.0f, 10.0f);
     xSemaphoreGive(s_lock);
     notify_flush();
 }

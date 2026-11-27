@@ -64,6 +64,7 @@ extern "C" void app_main(void)
     audio_task_set_input_gain_db(initial.input_gain_db);
     audio_task_set_output_trim_db(initial.output_trim_db);
     audio_task_set_gate(initial.gate_enabled, initial.gate_threshold_db, initial.gate_release_ms);
+    audio_task_set_eq(initial.eq_enabled, initial.eq_bass, initial.eq_mid, initial.eq_treble);
     audio_task_set_bypass(1);
 
     sdcard_init();
@@ -77,8 +78,8 @@ extern "C" void app_main(void)
 
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     ESP_LOGI(TAG,
-             "Audio engine running. I2S latency %d ms. Commands: gain, outgain, gate, slim, bypass, hw_bypass, models, "
-             "model, stats, sd.",
+             "Audio engine running. I2S latency %d ms. Commands: gain, outgain, gate, eq, slim, bypass, hw_bypass, "
+             "models, model, stats, sd.",
              i2s_ms);
     console_start();
 }
