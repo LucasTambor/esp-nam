@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-26 — 3-channel A2-Lite `.nam` misses 1.333 ms deadline under PSRAM XIP + LCD DMA
+
+- Symptom: On `Ecstasy 101B Blue.nam` (`SlimmableContainer`), `slim lite` (`3ch`) measured `cycles_mean 630841` (`1.58 ms` > `466666`-cycle wait budget), leaving `nam_played 0`, `output_nam 0`, and `missed 2208`, while `slim full` (`8ch` float baseline) measured `3899268` cycles (`9.75 ms`).
+- Root cause: `NAM Core` `A2FastModel<3>` placed its 23 layer history rings and weights in PSRAM (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024`) and executed `.text` from PSRAM XIP on a single core while the `1024x600` 60 Hz RGB565 DPI LCD streamed `73.7 MB/s` over the same Hex PSRAM bus. `A2EspS3Model<3>` in `components/namb/a2_esp_s3.cpp` was only wired to `.namb` binary files, ran `[0..32)` sequentially before calling `parallel(32, 64)`, performed `1024` redundant head `memcpy` calls per block, and lost `_head_b` because `dsps_dotprod_f32_arp4` overwrites `*dest`.
+- Fix: Route `.nam` JSON 3-channel A2 `WaveNet` models (standalone and `SlimmableContainer` `submodel[0]`) to `A2EspS3Model<3>`, allocate `L.conv_w` (`5.9 KB`) and `L.history` (`~54 KB`) in internal SRAM (`MALLOC_CAP_INTERNAL`) with `IRAM_ATTR` kernels, compute the 16-tap head directly over contiguous `_head_history` via `dsps_dotprod_f32` (`+ _head_b`), and wire lock-free concurrent dual-core slice execution (`Core 1` `[0..32)` + `Core 0` `[32..64)`) via `nam::namb_set_parallel_fn`. Keep 8-channel `submodel[1]` on `NAM Core` `A2FastModel<8>` in PSRAM for the M4 float baseline.
+- Files: `components/namb/a2_esp_s3.cpp`, `main/audio_task.cpp`, `main/model_store.cpp`, `ARCHITECTURE.md`
+- Validation: pass. `Ecstasy 101B Blue.nam` (`slim lite`, 3ch) runs at `cycles_mean 250243` (`0.63 ms`), `cycles_max 288446`, `nam_blocks 2687`, `nam_played 2687`, `missed 0`, `io_errors 0`, `output_nam 1`, `total_latency_ms 3.27`. `slim full` (8ch float baseline) measures `cycles_mean 3900021` (`9.75 ms`), `io_errors 0`.
+
 ### 2026-11-26 — `12.288 MHz` I2S `MCLK` couples NACK errors onto external `ES8388` I2C
 
 - Symptom: Connecting `I2S0_MCLK` (`J1` Pin 7 `GPIO23` -> `M144` Pin 22) caused `E (...) I2C_If: Fail to read/write to dev 20` during `esp_codec_dev_open` and intermittent `ESP_FAIL` on runtime `hw_bypass` commands, while disconnecting `MCLK` eliminated all I2C errors.

@@ -57,24 +57,30 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Exit `idf.py monitor` with `Ctrl+]`.
 
-## Gateway Touchscreen HMI (M3)
+## ESP-NAM Touchscreen HMI (M4)
 
 - **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
-- **`BYPASS` Button**: Toggles CPU digital `I2S_NUM_0` passthrough (`BYPASS: ON` dry copy vs `BYPASS: OFF` active noise gate + input gain), synchronized bidirectionally with the serial `bypass` command.
+- **Rotary Arc Knobs** (`0.5 dB` touch steps, double-tap to reset to default, persisted in NVS):
+  - **`Input`** (`-20.0` to `+20.0` dB, default `0.0` dB): Pre-model input drive.
+  - **`Threshold`** (`-80.0` to `-20.0` dB, default `-60.0` dB): Input noise gate open threshold (`6 dB` close hysteresis).
+  - **`Output`** (`-20.0` to `+20.0` dB, default `0.0` dB): Post-model output trim added on top of automatic `-18 dBFS` loudness normalization.
+- **`Noise Gate` Switch & State Badge**: Enables/disables the pre-NAM envelope noise gate (`OPEN` / `MUTED` / `OFF`) and persists in NVS.
+- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + Output Gain chain (`ACTIVE CHAIN`).
 - **NAM Model Selector Bar** (bottom row):
-  - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan` and active-model indicator.
-  - **`<` / `>` Buttons**: Step asynchronously to the previous or next sorted model on `/sdcard`.
-  - **`X` Button**: Unloads the active model, frees PSRAM, and clears the NVS `nam/model` selection.
-  - **Model Metadata Readout & Right Status Pill**: Displays parsed architecture (`Slimmable(WaveNet)`, `WaveNet`, `LSTM`, `ConvNet`), channel count, sample rate, loudness, load time, and free PSRAM while live audio remains glitch-free in bypass during M3.
+  - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan`.
+  - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active model (`nam/model` in NVS).
+  - **Right `A2 3ch LITE` / `A2 8ch FULL` Toggle Button**: Switches `SlimmableContainer` v0.7.0 models between 3-channel real-time mode (`slim 0.0`) and 8-channel baseline mode (`slim 1.0`).
 - **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard`.
 
 ## Serial Console (`nam>`)
 
 - `models`: Mount `/sdcard` and list sorted `.nam` and `.namb` files with `[1..N]` indices and file sizes.
-- `model` / `model <file.nam|index|none>`: Query active model metadata, load a `.nam`/`.namb` model by filename (spaces supported without quotes) or 1-based index and persist in NVS (`nam/model`), or pass `none` to unload and clear NVS.
-- `sd`: Mount microSD card at `/sdcard` (4-bit SDMMC Slot 0) and print capacity, free space, and root directory files.
-- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = raw ADC-to-DAC copy; `0` = active input-gain + noise-gate path).
-- `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback (`1` = analog loopback; `0` = normal I2S DAC output).
-- `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB).
-- `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release).
-- `stats`: Print CPU frequency, block/error/missed counters, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.
+- `model` / `model <file.nam|index|none>`: Query active model metadata, load a `.nam`/`.namb` model live (enabling active chain and saving `nam/model` in NVS), or pass `none` to unload and return to bypass.
+- `slim` / `slim <lite|full|0.0..1.0>`: Query or switch `SlimmableContainer` submodel size (`lite` = `0.0` 3ch `A2FastModel<3>`, `full` = `1.0` 8ch `A2FastModel<8>`), persisted in NVS.
+- `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB, persisted in NVS).
+- `outgain` / `outgain <dB>`: Query or set user output trim (`-20.0` to `20.0` dB added to loudness normalization, persisted in NVS).
+- `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release, persisted in NVS).
+- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + Gain chain).
+- `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback.
+- `sd`: Mount microSD card at `/sdcard` and print capacity, free space, and root directory files.
+- `stats` / `stats reset`: Print (or reset) cycle counters, `process_ms`, `nam_played`, `missed`, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.

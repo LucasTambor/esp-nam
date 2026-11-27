@@ -4,10 +4,11 @@ idf_component_register(
         "board_audio.c"
         "audio_task.cpp"
         "console.cpp"
+        "dsp_settings.c"
         "model_store.cpp"
         "sdcard.c"
         "hmi/display_init.c"
-        "hmi/gateway_ui.cpp"
+        "hmi/ui.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         nam

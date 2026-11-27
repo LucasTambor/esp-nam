@@ -4,9 +4,9 @@
 
 ESP-IDF firmware that runs Neural Amp Modeler (`NAM Core`) on an **ESP32-P4X-Function-EV-Board** (ESP32-P4 chip revision v3.2, 400 MHz dual-core RISC-V, 32 MB 250 MHz Hex PSRAM) with an external **M5Stack Module Audio** (`SKU: M144`, `ES8388` codec + `STM32G030F6P6` MCU) over header `J1` and a **7-inch 1024x600 MIPI-DSI Touchscreen** (`EK79007` + `GT911`). Audio runs at 48 kHz in 64-frame blocks (`1.333 ms` period). End-to-end latency target is `<= 5.0 ms`.
 
-### Current Milestone State (M3)
+### Current Milestone State (M4)
 
-Full-duplex `I2S_NUM_0` audio bypass/gate chain, 4-bit SDMMC Slot 0 microSD mounting (`/sdcard`), asynchronous `.nam` JSON (`v0.5.0–v0.7.0`, including `SlimmableContainer` A2, `WaveNet`, `LSTM`, `ConvNet`, `Linear`, `Sequential`) and `.namb` binary model loading into 32 MB PSRAM with NVS (`nam/model`) persistence, and the `1024x600` LVGL v9 `GATEWAY` HMI featuring 24-LED `IN`/`OUT` peak meters, Bypass toggle, SD status badge, and the **NAM Model Selector Bar** + touch-scrollable `/sdcard` file browser modal. Audio stays in bypass in M3 while validating `.nam` parsing and memory lifecycle. Subsequent milestones add live float `NAM Core` execution + Gate/Gain knobs (M4), ESP32-P4 RISC-V PIE (`Xesppie`) real-time `A2-Full` + Settings modal (M5), 3-band `esp_ae_eq` + EQ knobs (M6), and `.wav` Cabinet IR convolution + IR bar (M7).
+Live two-core float `NAM Core` execution (`A2FastModel<3>` Lite/Nano, `LSTM`, `ConvNet`, `Linear`, and baseline float `A2FastModel<8>` benchmarked with non-stalling dry fallback when over budget), pre-model envelope Noise Gate, Input Gain, automatic `-18 dBFS` loudness normalization + Output Gain trim, debounced NVS persistence (`dsp_settings`), and the `1024x600` LVGL v9 `ESP-NAM` HMI with **Input**, **Threshold**, and **Output** blue-halo rotary arc knobs (double-tap reset to defaults), **Noise Gate** switch, **Active/Bypass** toggle, 24-LED `IN`/`OUT` peak meters, and **NAM Model Selector Bar** (including `3ch LITE` / `8ch FULL` `SlimmableContainer` toggle). Subsequent milestones add ESP32-P4 RISC-V PIE (`Xesppie`) real-time 8-channel `A2-Full` + Settings modal (M5), 3-band `esp_ae_eq` + EQ knobs (M6), and `.wav` Cabinet IR convolution + IR bar (M7).
 
 ## Hardware
 
@@ -78,35 +78,37 @@ Submodules under `third_party/` stay unmodified except the authorized 2-line v0.
 | `esp-dsp` | registry | managed | ESP32-P4 `_arp4` DSP kernels. | Replace NAM topology. |
 | `main` | application | `main/main.cpp` | Boot, `M144` setup, audio start, `sdcard_init`, `model_store_init`, HMI init, console. | Call `DSP::process`. |
 | `board_audio` | application | `main/board_audio.c` | `J1` `I2S_NUM_0` pin map, `I2C_NUM_1` `175 ns` HW glitch filter, and `hw_bypass` wrapper. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task.cpp` | Core 0 prio 19 I2S loop, bypass, gate, peak envelope atomics, Core 1 prio 22 `nam_stage_b`. | Call `DSP::process` directly. |
+| `audio_task` | application | `main/audio_task.cpp` | Core 0 prio 19 I2S + Gate, Core 1 prio 22 `nam_stage_b` float DSP, non-stalling budget guard, peak/cycle atomics. | Call `DSP::process` directly. |
+| `dsp_settings` | application | `main/dsp_settings.c` | Debounced (`400 ms`, prio 1) NVS persistence for `gain`, `outgain`, `gate`, and `slim`. | Preempt `audio_task` or `LVGL`. |
 | `sdcard` | application | `main/sdcard.c` | Thread-safe SDMMC Slot 0 mount/unmount recovery, `sd_worker` probe task, `sd` report. | Run on `audio_task`. |
 | `display_init` | application | `main/hmi/display_init.c` | `EK79007` MIPI-DSI + `GT911` touch registration on `esp_lvgl_adapter`. | Reinitialize `I2C_NUM_1`. |
-| `gateway_ui` | application | `main/hmi/gateway_ui.cpp` | `1024x600` `GATEWAY` HMI (24-LED meters, Bypass, SD badge, NAM Model Bar + browser modal). | Perform VFS I/O in LVGL timer. |
-| `console` | application | `main/console.cpp` | USB Serial/JTAG REPL (`models`, `model`, `bypass`, `hw_bypass`, `gain`, `gate`, `stats`, `sd`). | Block `audio_task`. |
-| `model_store` | application | `main/model_store.cpp` | Async `model_worker` (`.nam`/`.namb` PSRAM loader, metadata extractor, NVS `nam/model`). | Call `DSP::process` directly. |
+| `ui` | application | `main/hmi/ui.cpp` | `1024x600` `ESP-NAM` HMI (Input/Threshold/Output knobs with double-tap reset, Gate switch, meters, NAM bar). | Perform VFS I/O in LVGL timer. |
+| `console` | application | `main/console.cpp` | USB Serial/JTAG REPL (`gain`, `outgain`, `gate`, `slim`, `models`, `model`, `bypass`, `hw_bypass`, `stats`, `sd`). | Block `audio_task`. |
+| `model_store` | application | `main/model_store.cpp` | Async `model_worker` (`.nam`/`.namb` loader, `SlimmableModel` size selector, live DSP handoff, NVS `nam/model`). | Call `DSP::process` directly. |
 
 ## Interaction
 
-- Boot (`M3`): `app_main` initializes NVS, `board_audio_init_i2c()` (`175 ns` HW glitch filter), `audio_module` (`0x33`), and `board_audio` (`0x10` `ES8388` on `I2S_NUM_0`), starts `audio_task` (Core 0, prio 19) and `nam_stage_b` (Core 1, prio 22) in `bypass = 1`, starts `sd_worker` (Core 0, prio 3) and `model_worker` (Core 0, prio 3, asynchronous NVS `nam/model` restore), initializes the `1024x600` MIPI-DSI display + `GT911` touch (`LVGL` worker on Core 1, prio 5), builds the `GATEWAY` HMI + NAM Model Bar, and starts the `nam>` USB Serial/JTAG REPL.
-- Async `.nam` Loading & Heap Routing: `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024` routes `nlohmann::json` parse buffers, `std::vector<float>` weights, and `Eigen::MatrixXf` allocations above `1 KB` directly into 32 MB 250 MHz Hex PSRAM while keeping `64 KB` of internal SRAM strictly reserved for DMA. `model_worker` validates the `.nam` JSON via `nam::validate_nam_file`, frees the temporary JSON tree and `dspData` copy before calling `nam_amp_prepare` (64-frame cooperative prewarm yielding every 8 blocks), logs full metadata and free heap, and saves the filename in NVS (`nam/model`).
-- Peak Metering & HMI Synchronization: `audio_task` updates peak atomics per 64-frame period. A 30 Hz `lv_timer` polls `audio_task_copy_stats`, `sdcard_get_cached_status`, and `model_store_get_info` without VFS or I2C calls. Tapping `<`, `>`, `X`, or a filename in the `/sdcard` modal posts a non-blocking request to `model_worker`.
+- Boot (`M4`): `app_main` initializes NVS, restores persisted Gain/Gate/Slim settings via `dsp_settings_init()`, initializes hardened `I2C_NUM_1`, `audio_module` (`0x33`), and `board_audio` (`0x10` `ES8388` on `I2S_NUM_0`), starts `audio_task` (Core 0, prio 19) and `nam_stage_b` (Core 1, prio 22), starts `sd_worker` and `model_worker` (which restores NVS `nam/model`, applies `slim`, publishes `s_live` via `audio_task_release_nam`, and clears `bypass`), brings up the `ESP-NAM` HMI, and starts `nam>`.
+- Two-Core Live Float Execution & Over-Budget Guard: On each 64-frame (`1.333 ms`, `533,333`-cycle) period, `audio_task` on Core 0 applies the pre-model envelope Noise Gate (`stage_a_cycles`). If `nam_stage_b` on Core 1 is idle, `audio_task` dispatches `nam_amp_process` and assists concurrently with `[32..64)` frame slices via `nam::namb_set_parallel_fn` while waiting up to `7/8` of the period (`466,666` cycles = `1.167 ms`). 3-channel A2 `.nam` models (`A2EspS3Model<3>`) keep weights, 23 layer history rings, and `IRAM_ATTR` kernels in internal SRAM and execute `[0..32)` on Core 1 concurrently with `[32..64)` on Core 0 (`cycles_mean = 250,243` / `0.63 ms` at `400 MHz`, `total_latency_ms = 3.27 ms`, `output_nam = 1`, `missed = 0`). Over-budget float models (`slim full` 8-channel `A2FastModel<8>` measured at `3,900,021` cycles / `9.75 ms` in PSRAM) never stall Core 0: `audio_task` outputs gated dry audio on schedule (`io_errors = 0`, `missed++`), while `nam_stage_b` records silicon cycles and yields `2 ms` so `LVGL` on Core 1 stays responsive.
+- Bidirectional HMI & Debounced NVS: Touching `Input`, `Threshold`, `Output`, or `Noise Gate` updates `audio_task` atomics immediately and schedules a `400 ms` coalesced NVS commit on `nvs_flush` (Core 0, prio 1). Console `gain`, `outgain`, `gate`, `slim`, and `bypass` commands update the touchscreen on the next 30 Hz timer tick.
 
 ```mermaid
 flowchart LR
     guitar[TRS Guitar In] --> es8388["M144 ES8388 (0x10)"]
-    es8388 <-->|"I2S0 64f @ 48kHz"| audioTask["audio_task (Core 0, prio 19)"]
+    es8388 <-->|"I2S0 64f @ 48kHz"| audioTask["audio_task: Gate (Core 0, prio 19)"]
+    audioTask <-->|"Same-period <=1.17ms"| stageB["nam_stage_b: nam_amp_process (Core 1, prio 22)"]
     audioTask --> es8388
     es8388 --> phones[TRRS Stereo Headphones]
 
-    sdSlot["SDMMC Slot 0 (/sdcard)"] <--> sdWorker["sd_worker (Core 0, prio 3)"]
-    sdSlot <-->|".nam / .namb"| modelWorker["model_worker (Core 0, prio 3)"]
-    nvs["NVS (nam/model)"] <--> modelWorker
-    gt911["GT911 Touch (I2C1 GPIO7/8)"] --> lvglTask["Gateway LVGL v9 HMI (Core 1, prio 5)"]
+    sdSlot["SDMMC Slot 0 (/sdcard)"] <-->|".nam / .namb"| modelWorker["model_worker (Core 0, prio 3)"]
+    nvs["NVS (nam/*)"] <--> modelWorker
+    nvs <--> nvsFlush["nvs_flush (Core 0, prio 1)"]
+    gt911["GT911 Touch (I2C1 GPIO7/8)"] --> lvglTask["ESP-NAM LVGL v9 HMI (Core 1, prio 5)"]
     lvglTask -->|"MIPI-DSI DMA2D"| lcd["7-inch 1024x600 LCD"]
-    audioTask -.->|"Atomics: in/out peak, bypass"| lvglTask
-    modelWorker -.->|"Snapshot: name, arch, loudness"| lvglTask
-    lvglTask -.->|"Async load / step / clear"| modelWorker
-    console["USB Serial/JTAG REPL"] -.->|"models, model, sd, bypass, stats"| modelWorker
+    lvglTask <-->|"Atomics: Gain, Out, Gate, Bypass"| audioTask
+    lvglTask -.->|"Debounced 400ms"| nvsFlush
+    lvglTask -.->|"Load / Step / Slim"| modelWorker
+    modelWorker -->|"audio_task_release_nam"| stageB
 ```
 
 ## Real-time rules

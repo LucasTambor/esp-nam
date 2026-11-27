@@ -17,6 +17,8 @@ struct audio_task_stats {
     uint32_t stage_a_cycles;
     uint32_t stage_b_cycles;
     float input_gain_db;
+    float model_norm_db;
+    float output_trim_db;
     float output_gain_db;
     float input_peak_db;
     float output_peak_db;
@@ -30,16 +32,18 @@ struct audio_task_stats {
     int cpu1_busy_pct;
 };
 
-void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_gain_db);
+void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db);
 void audio_task_set_input_gain_db(float db);
+void audio_task_set_output_trim_db(float db);
 void audio_task_set_bypass(int bypass);
 /* Threshold is the open level. Close sits 6 dB lower. Release is the gain slew. */
 void audio_task_set_gate(int enabled, float threshold_db, float release_ms);
+void audio_task_reset_perf_stats(void);
 void audio_task_copy_stats(audio_task_stats *out);
 
 /* Stop submitting NAM jobs and wait until both stages are outside the engine.
  * The DAC keeps the input copy. Returns false if that wait exceeds 2 s. */
 bool audio_task_hold_nam(void);
 
-/* Publish a float-DSP model. Call only after a successful hold, or before audio_task_start. */
-void audio_task_release_nam(nam::DSP *dsp, float output_gain_db);
+/* Publish a float-DSP model with its loudness normalization gain (dB). */
+void audio_task_release_nam(nam::DSP *dsp, float model_norm_db);

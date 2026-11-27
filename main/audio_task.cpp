@@ -1,6 +1,8 @@
 #include "audio_task.h"
 
+#include "a2_esp_s3.h"
 #include "board_audio.h"
+#include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_log.h"
 #include "esp_private/esp_clk.h"
@@ -10,6 +12,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nam_amp.h"
+#include "namb.h"
 
 #include <atomic>
 #include <cmath>
@@ -26,11 +29,14 @@ static esp_codec_dev_handle_t s_dev = nullptr;
 static nam::DSP *s_dsp = nullptr;
 static TaskHandle_t s_stage_b_task = nullptr;
 static TaskHandle_t s_audio_task = nullptr;
-static float s_output_gain_db = 0.0f;
 static uint32_t s_budget = 0;
+static uint32_t s_wait_budget = 0;
 
 static std::atomic<uint32_t> s_gain_bits{0x3f800000u}; /* 1.0f */
 static std::atomic<uint32_t> s_gain_db_bits{0};
+static std::atomic<uint32_t> s_model_norm_db_bits{0};
+static std::atomic<uint32_t> s_output_trim_db_bits{0};
+static std::atomic<uint32_t> s_output_trim_lin_bits{0x3f800000u};
 static std::atomic<uint32_t> s_output_gain_bits{0x3f800000u};
 static std::atomic<uint32_t> s_bypass{0};
 static std::atomic<uint32_t> s_gate_enabled{1};
@@ -54,6 +60,7 @@ static std::atomic<uint32_t> s_io_errors{0};
 static std::atomic<uint32_t> s_cycles_max{0};
 static std::atomic<uint32_t> s_stage_a_mean{0};
 static std::atomic<uint32_t> s_stage_b_mean{0};
+static std::atomic<uint32_t> s_reset_cycles{0};
 static std::atomic<uint32_t> s_output_nam{0};
 static std::atomic<uint32_t> s_in_peak_bits{0};
 static std::atomic<uint32_t> s_out_peak_bits{0};
@@ -87,6 +94,14 @@ static uint32_t float_to_bits(float value)
     uint32_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
+}
+
+static void refresh_output_gain_linear(void)
+{
+    const float norm_db = bits_to_float(s_model_norm_db_bits.load(std::memory_order_relaxed));
+    const float trim_db = bits_to_float(s_output_trim_db_bits.load(std::memory_order_relaxed));
+    s_output_trim_lin_bits.store(float_to_bits(nam_amp_db_to_linear(trim_db)), std::memory_order_relaxed);
+    s_output_gain_bits.store(float_to_bits(nam_amp_db_to_linear(norm_db + trim_db)), std::memory_order_relaxed);
 }
 
 static float linear_to_dbfs(float peak)
@@ -208,21 +223,85 @@ static void pack_mono(const float *samples, int16_t *pcm)
     }
 }
 
-static bool wait_flag(const std::atomic<uint32_t> &flag, uint32_t budget_cycles)
+enum SliceState : uint32_t {
+    kSliceIdle = 0,
+    kSliceReady = 1,
+    kSliceClaimed = 2,
+};
+
+static nam::wavenet::a2_esp_s3::FrameJob *s_slice_job_ptr = nullptr;
+static std::atomic<uint32_t> s_slice_state{kSliceIdle};
+static std::atomic<uint32_t> s_core0_helping{0};
+
+IRAM_ATTR static void run_frame_job_slice(nam::wavenet::a2_esp_s3::FrameJob *job, int begin, int end)
 {
+    if (job->layer >= 0) {
+        job->model->run_layer_frames(job->layer, job->cond, begin, end);
+    } else {
+        job->model->run_head_frames(job->head_out, begin, end);
+    }
+}
+
+IRAM_ATTR static void parallel_dispatch(int begin, int end, void *ctx)
+{
+    auto *job = static_cast<nam::wavenet::a2_esp_s3::FrameJob *>(ctx);
+    if (job == nullptr || job->model == nullptr) {
+        return;
+    }
+    if (s_core0_helping.load(std::memory_order_acquire) == 0 || (end - begin) != 64) {
+        run_frame_job_slice(job, begin, end);
+        return;
+    }
+
+    /* Publish [32..64) to Core 0 BEFORE running [0..32) on Core 1 so both cores execute concurrently. */
+    s_slice_job_ptr = job;
+    s_slice_state.store(kSliceReady, std::memory_order_release);
+
+    run_frame_job_slice(job, 0, 32);
+
+    uint32_t expected = kSliceReady;
+    if (s_slice_state.compare_exchange_strong(expected, kSliceIdle, std::memory_order_acq_rel)) {
+        run_frame_job_slice(job, 32, 64);
+        return;
+    }
+    while (s_slice_state.load(std::memory_order_acquire) != kSliceIdle) {
+    }
+}
+
+IRAM_ATTR static bool wait_stage_b_and_help(uint32_t budget_cycles)
+{
+    s_core0_helping.store(1, std::memory_order_release);
     const uint32_t start = esp_cpu_get_cycle_count();
-    while (flag.load(std::memory_order_acquire) == 0) {
+    bool finished = false;
+    while (true) {
+        uint32_t expected = kSliceReady;
+        if (s_slice_state.compare_exchange_weak(expected, kSliceClaimed, std::memory_order_acq_rel)) {
+            nam::wavenet::a2_esp_s3::FrameJob *job = s_slice_job_ptr;
+            run_frame_job_slice(job, 32, 64);
+            s_slice_state.store(kSliceIdle, std::memory_order_release);
+        }
+        if (s_stage_b_done.load(std::memory_order_acquire) != 0) {
+            finished = true;
+            break;
+        }
         if ((esp_cpu_get_cycle_count() - start) > budget_cycles) {
-            return false;
+            break;
         }
     }
-    return true;
+    s_core0_helping.store(0, std::memory_order_release);
+    return finished;
 }
 
 void audio_task_set_input_gain_db(float db)
 {
     s_gain_db_bits.store(float_to_bits(db), std::memory_order_relaxed);
     s_gain_bits.store(float_to_bits(nam_amp_db_to_linear(db)), std::memory_order_relaxed);
+}
+
+void audio_task_set_output_trim_db(float db)
+{
+    s_output_trim_db_bits.store(float_to_bits(db), std::memory_order_relaxed);
+    refresh_output_gain_linear();
 }
 
 void audio_task_set_bypass(int bypass)
@@ -246,6 +325,17 @@ void audio_task_set_gate(int enabled, float threshold_db, float release_ms)
     s_gate_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
 }
 
+void audio_task_reset_perf_stats(void)
+{
+    s_cycles_max.store(0, std::memory_order_relaxed);
+    s_stage_a_mean.store(0, std::memory_order_relaxed);
+    s_stage_b_mean.store(0, std::memory_order_relaxed);
+    s_nam_blocks.store(0, std::memory_order_relaxed);
+    s_nam_played.store(0, std::memory_order_relaxed);
+    s_missed.store(0, std::memory_order_relaxed);
+    s_reset_cycles.store(1, std::memory_order_release);
+}
+
 void audio_task_copy_stats(audio_task_stats *out)
 {
     if (out == nullptr) {
@@ -262,7 +352,9 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->cycles_mean = out->stage_a_cycles > out->stage_b_cycles ? out->stage_a_cycles : out->stage_b_cycles;
     out->budget_cycles = s_budget;
     out->input_gain_db = bits_to_float(s_gain_db_bits.load(std::memory_order_relaxed));
-    out->output_gain_db = s_output_gain_db;
+    out->model_norm_db = bits_to_float(s_model_norm_db_bits.load(std::memory_order_relaxed));
+    out->output_trim_db = bits_to_float(s_output_trim_db_bits.load(std::memory_order_relaxed));
+    out->output_gain_db = out->model_norm_db + out->output_trim_db;
     out->input_peak_db = linear_to_dbfs(bits_to_float(s_in_peak_bits.load(std::memory_order_relaxed)));
     out->output_peak_db = linear_to_dbfs(bits_to_float(s_out_peak_bits.load(std::memory_order_relaxed)));
     out->gate_threshold_db = bits_to_float(s_gate_threshold_bits.load(std::memory_order_relaxed));
@@ -286,6 +378,10 @@ static void stage_b_task(void *arg)
     uint32_t cycles_count = 0;
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_reset_cycles.exchange(0, std::memory_order_acq_rel) != 0) {
+            cycles_sum = 0;
+            cycles_count = 0;
+        }
         if (s_fallback_job.load(std::memory_order_acquire) != 0) {
             nam::DSP *dsp = s_dsp;
             uint32_t cycles = 0;
@@ -305,10 +401,12 @@ static void stage_b_task(void *arg)
             s_nam_blocks.fetch_add(1, std::memory_order_relaxed);
             s_fallback_job.store(0, std::memory_order_release);
             s_stage_b_done.store(1, std::memory_order_release);
-            s_stage_b_busy.store(0, std::memory_order_release);
-            if (s_audio_task != nullptr) {
-                xTaskNotifyGive(s_audio_task);
+
+            /* Yield Core 1 after an over-budget block so LVGL (prio 5) and IDLE1 stay responsive. */
+            if (cycles > s_wait_budget) {
+                vTaskDelay(pdMS_TO_TICKS(2));
             }
+            s_stage_b_busy.store(0, std::memory_order_release);
         }
     }
 }
@@ -338,43 +436,71 @@ static void audio_task(void *arg)
 
         if (run_dsp) {
             s_stage_a_busy.store(1, std::memory_order_release);
+            const uint32_t a_start = esp_cpu_get_cycle_count();
             const bool gated = s_gate_enabled.load(std::memory_order_relaxed) != 0;
             if (gated) {
                 for (int i = 0; i < kFrames; i++) {
                     s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
                 }
                 gate_apply(s_stage_in, kFrames);
-                pack_mono(s_stage_in, s_job_in);
             } else {
                 s_gate_is_open.store(1, std::memory_order_relaxed);
-                memcpy(s_job_in, input, sizeof(input));
             }
-            s_stage_b_done.store(0, std::memory_order_relaxed);
-            s_fallback_job.store(1, std::memory_order_release);
-            s_stage_b_busy.store(1, std::memory_order_release);
-            xTaskNotifyGive(s_stage_b_task);
-            const bool finished = wait_flag(s_stage_b_done, s_budget);
-            if (finished) {
-                memcpy(output, s_job_out, sizeof(output));
-                nam_ready = true;
-                s_nam_played.fetch_add(1, std::memory_order_relaxed);
-            } else if (gated) {
-                pack_mono(s_stage_in, output);
-                s_missed.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t a_cycles = esp_cpu_get_cycle_count() - a_start;
+            s_stage_a_mean.store(a_cycles, std::memory_order_relaxed);
+
+            /* Submit to Stage B only if Core 1 is idle; never stall Core 0 past the I2S period. */
+            if (s_stage_b_busy.load(std::memory_order_acquire) == 0) {
+                if (gated) {
+                    pack_mono(s_stage_in, s_job_in);
+                } else {
+                    memcpy(s_job_in, input, sizeof(input));
+                }
+                s_stage_b_done.store(0, std::memory_order_relaxed);
+                s_fallback_job.store(1, std::memory_order_release);
+                s_stage_b_busy.store(1, std::memory_order_release);
+                xTaskNotifyGive(s_stage_b_task);
+
+                if (wait_stage_b_and_help(s_wait_budget)) {
+                    memcpy(output, s_job_out, sizeof(output));
+                    nam_ready = true;
+                    s_nam_played.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    if (gated) {
+                        const float dry_gain =
+                            bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
+                            bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+                        for (int i = 0; i < kFrames; i++) {
+                            s_stage_in[i] *= dry_gain;
+                        }
+                        pack_mono(s_stage_in, output);
+                    } else {
+                        memcpy(output, input, sizeof(output));
+                    }
+                    s_missed.fetch_add(1, std::memory_order_relaxed);
+                }
             } else {
-                memcpy(output, input, sizeof(output));
+                if (gated) {
+                    const float dry_gain =
+                        bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
+                        bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
+                    for (int i = 0; i < kFrames; i++) {
+                        s_stage_in[i] *= dry_gain;
+                    }
+                    pack_mono(s_stage_in, output);
+                } else {
+                    memcpy(output, input, sizeof(output));
+                }
                 s_missed.fetch_add(1, std::memory_order_relaxed);
             }
+
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!nam_ready) {
-                while (s_stage_b_done.load(std::memory_order_acquire) == 0) {
-                }
-            }
             s_stage_a_busy.store(0, std::memory_order_release);
         } else if (!bypass) {
-            const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
+            const float gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed)) *
+                               bits_to_float(s_output_trim_lin_bits.load(std::memory_order_relaxed));
             for (int i = 0; i < kFrames; i++) {
                 s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
             }
@@ -384,7 +510,7 @@ static void audio_task(void *arg)
                 s_gate_is_open.store(1, std::memory_order_relaxed);
             }
             for (int i = 0; i < kFrames; i++) {
-                s_stage_in[i] *= in_gain;
+                s_stage_in[i] *= gain;
             }
             pack_mono(s_stage_in, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
@@ -427,21 +553,25 @@ static void silence_idle_watchdog(void)
     }
 }
 
-void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_gain_db)
+void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db)
 {
     s_dev = dev;
     s_dsp = dsp;
-    s_output_gain_db = output_gain_db;
-    s_output_gain_bits.store(float_to_bits(nam_amp_db_to_linear(output_gain_db)), std::memory_order_relaxed);
+    s_model_norm_db_bits.store(float_to_bits(model_norm_db), std::memory_order_relaxed);
+    refresh_output_gain_linear();
+
     const uint32_t cpu_hz = esp_clk_cpu_freq();
     s_budget = static_cast<uint32_t>((static_cast<uint64_t>(cpu_hz) * kFrames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
+    s_wait_budget = (s_budget * 7u) / 8u;
     audio_task_set_input_gain_db(0.0f);
-    audio_task_set_bypass(0);
+    audio_task_set_output_trim_db(0.0f);
+    audio_task_set_bypass(1);
     audio_task_set_gate(1, -60.0f, 120.0f);
+    nam::namb_set_parallel_fn(parallel_dispatch);
     silence_idle_watchdog();
 
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    if (xTaskCreatePinnedToCoreWithCaps(stage_b_task, "nam_stage_b", 8192, nullptr, kStageBPriority, &s_stage_b_task, 1,
+    if (xTaskCreatePinnedToCoreWithCaps(stage_b_task, "nam_stage_b", 12288, nullptr, kStageBPriority, &s_stage_b_task, 1,
                                         caps) != pdPASS) {
         ESP_LOGE(TAG, "nam_stage_b create failed");
     }
@@ -449,9 +579,9 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float output_ga
                                         caps) != pdPASS) {
         ESP_LOGE(TAG, "audio_task create failed");
     }
-    ESP_LOGI(TAG, "audio Core0 prio %u, stage B Core1 prio %u, budget %lu cycles",
+    ESP_LOGI(TAG, "audio Core0 prio %u, stage B Core1 prio %u, budget %lu cycles (wait %lu)",
              static_cast<unsigned>(kAudioPriority), static_cast<unsigned>(kStageBPriority),
-             static_cast<unsigned long>(s_budget));
+             static_cast<unsigned long>(s_budget), static_cast<unsigned long>(s_wait_budget));
 }
 
 bool audio_task_hold_nam(void)
@@ -471,10 +601,11 @@ bool audio_task_hold_nam(void)
     return true;
 }
 
-void audio_task_release_nam(nam::DSP *dsp, float output_gain_db)
+void audio_task_release_nam(nam::DSP *dsp, float model_norm_db)
 {
     s_dsp = dsp;
-    s_output_gain_db = output_gain_db;
-    s_output_gain_bits.store(float_to_bits(nam_amp_db_to_linear(output_gain_db)), std::memory_order_relaxed);
+    s_model_norm_db_bits.store(float_to_bits(model_norm_db), std::memory_order_relaxed);
+    refresh_output_gain_linear();
+    audio_task_reset_perf_stats();
     s_hold.store(0, std::memory_order_release);
 }

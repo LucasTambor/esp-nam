@@ -28,10 +28,14 @@ typedef struct {
     double sample_rate_hz;
     float loudness_db;
     float output_gain_db;
+    float slim_value;
     float load_ms;
     uint32_t heap_internal_free;
     uint32_t heap_spiram_free;
 } model_store_info_t;
+
+/* Set initial slimmable size (0.0..1.0) before model_store_init() restores NVS model. */
+void model_store_set_initial_slim(float slim_value);
 
 /* Start background model loader task and queue async NVS restore (`nam/model`). */
 void model_store_init(void);
@@ -50,6 +54,12 @@ esp_err_t model_store_request_load(const char *name);
 
 /* Non-blocking async prev/next step (-1 or +1) across sorted /sdcard models. */
 esp_err_t model_store_request_step(int delta);
+
+/* Non-blocking async slimmable size update (0.0 = Lite/Nano, 1.0 = Full/Standard). */
+esp_err_t model_store_request_slim(float slim_value);
+
+/* Console `slim`: synchronous slimmable size update (0.0..1.0). */
+int model_store_set_slim_sync(float slim_value);
 
 /* Console `models`: print sorted .nam and .namb files on /sdcard. */
 int model_store_list(void);

@@ -4,10 +4,11 @@
 #include "board_audio.h"
 #include "bsp/esp-bsp.h"
 #include "console.h"
+#include "dsp_settings.h"
 #include "esp_codec_dev.h"
 #include "esp_log.h"
 #include "hmi/display_init.h"
-#include "hmi/gateway_ui.h"
+#include "hmi/ui.h"
 #include "model_store.h"
 #include "namb.h"
 #include "nvs_flash.h"
@@ -27,6 +28,9 @@ extern "C" void app_main(void)
         nvs_err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_err);
+
+    dsp_settings_t initial = {};
+    dsp_settings_init(&initial);
 
     ESP_ERROR_CHECK(board_audio_init_i2c());
     ESP_ERROR_CHECK(audio_module_init(bsp_i2c_get_handle()));
@@ -55,19 +59,24 @@ extern "C" void app_main(void)
     nam::namb_init();
 
     audio_task_start(dev, nullptr, 0.0f);
+    audio_task_set_input_gain_db(initial.input_gain_db);
+    audio_task_set_output_trim_db(initial.output_trim_db);
+    audio_task_set_gate(initial.gate_enabled, initial.gate_threshold_db, initial.gate_release_ms);
     audio_task_set_bypass(1);
 
     sdcard_init();
+    model_store_set_initial_slim(initial.slim_value);
     model_store_init();
 
     lv_display_t *disp = display_init();
     if (disp != nullptr) {
-        gateway_ui_init(disp);
+        ui_init(disp);
     }
 
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     ESP_LOGI(TAG,
-             "Live bypass running. I2S latency %d ms. Commands: bypass, hw_bypass, gain, gate, models, model, stats, sd.",
+             "Audio engine running. I2S latency %d ms. Commands: gain, outgain, gate, slim, bypass, hw_bypass, models, "
+             "model, stats, sd.",
              i2s_ms);
     console_start();
 }

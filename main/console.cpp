@@ -2,6 +2,7 @@
 
 #include "audio_task.h"
 #include "board_audio.h"
+#include "dsp_settings.h"
 #include "model_store.h"
 #include "sdcard.h"
 
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 static const char *TAG = "console";
 
@@ -35,7 +37,35 @@ static int cmd_gain(int argc, char **argv)
         return 1;
     }
     audio_task_set_input_gain_db(db);
+    dsp_settings_UpdateInputGain(db);
     printf("gain %.1f dB\n", db);
+    return 0;
+}
+
+static int cmd_outgain(int argc, char **argv)
+{
+    audio_task_stats stats = {};
+    audio_task_copy_stats(&stats);
+    if (argc == 1) {
+        printf("outgain %.1f dB (norm %.2f dB, total %.2f dB)\n", stats.output_trim_db, stats.model_norm_db,
+               stats.output_gain_db);
+        return 0;
+    }
+    if (argc != 2) {
+        printf("outgain <dB>\n");
+        return 1;
+    }
+    char *end = nullptr;
+    const float db = strtof(argv[1], &end);
+    if (end == argv[1] || db < -20.0f || db > 20.0f) {
+        printf("outgain is -20 to 20 dB\n");
+        return 1;
+    }
+    audio_task_set_output_trim_db(db);
+    dsp_settings_UpdateOutputTrim(db);
+    audio_task_copy_stats(&stats);
+    printf("outgain %.1f dB (norm %.2f dB, total %.2f dB)\n", stats.output_trim_db, stats.model_norm_db,
+           stats.output_gain_db);
     return 0;
 }
 
@@ -83,7 +113,7 @@ static int cmd_gate(int argc, char **argv)
     audio_task_copy_stats(&stats);
     if (argc == 1) {
         if (stats.gate_enabled == 0) {
-            printf("gate off\n");
+            printf("gate off (threshold %.1f dB release %.0f ms)\n", stats.gate_threshold_db, stats.gate_release_ms);
         } else {
             printf("gate %.1f dB release %.0f ms open %d\n", stats.gate_threshold_db, stats.gate_release_ms,
                    stats.gate_open);
@@ -92,11 +122,13 @@ static int cmd_gate(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "off") == 0) {
         audio_task_set_gate(0, stats.gate_threshold_db, stats.gate_release_ms);
+        dsp_settings_UpdateGate(0, stats.gate_threshold_db, stats.gate_release_ms);
         printf("gate off\n");
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "on") == 0) {
         audio_task_set_gate(1, stats.gate_threshold_db, stats.gate_release_ms);
+        dsp_settings_UpdateGate(1, stats.gate_threshold_db, stats.gate_release_ms);
         printf("gate %.1f dB release %.0f ms\n", stats.gate_threshold_db, stats.gate_release_ms);
         return 0;
     }
@@ -120,14 +152,49 @@ static int cmd_gate(int argc, char **argv)
         }
     }
     audio_task_set_gate(1, db, release);
+    dsp_settings_UpdateGate(1, db, release);
     printf("gate %.1f dB release %.0f ms\n", db, release);
     return 0;
 }
 
+static int cmd_slim(int argc, char **argv)
+{
+    model_store_info_t info = {};
+    model_store_get_info(&info);
+    if (argc == 1) {
+        printf("slim %.2f (%s, active channels %d)\n", info.slim_value, info.slim_value < 0.5f ? "lite" : "full",
+               info.channels);
+        return 0;
+    }
+    if (argc != 2) {
+        printf("slim <lite|full|0.0..1.0>\n");
+        return 1;
+    }
+    float val = 0.0f;
+    if (strcasecmp(argv[1], "lite") == 0 || strcasecmp(argv[1], "nano") == 0) {
+        val = 0.0f;
+    } else if (strcasecmp(argv[1], "full") == 0 || strcasecmp(argv[1], "std") == 0 ||
+               strcasecmp(argv[1], "standard") == 0) {
+        val = 1.0f;
+    } else {
+        char *end = nullptr;
+        val = strtof(argv[1], &end);
+        if (end == argv[1] || val < 0.0f || val > 1.0f) {
+            printf("slim <lite|full|0.0..1.0>\n");
+            return 1;
+        }
+    }
+    dsp_settings_UpdateSlim(val);
+    return model_store_set_slim_sync(val);
+}
+
 static int cmd_stats(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc == 2 && strcmp(argv[1], "reset") == 0) {
+        audio_task_reset_perf_stats();
+        printf("stats reset\n");
+        return 0;
+    }
     audio_task_stats stats = {};
     audio_task_copy_stats(&stats);
     const uint32_t cpu_hz = static_cast<uint32_t>(esp_clk_cpu_freq());
@@ -136,8 +203,8 @@ static int cmd_stats(int argc, char **argv)
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     const double i2s_latency_ms = BOARD_AUDIO_DMA_DESC * block_ms;
     constexpr double kCodecGroupDelayMs = 0.60;
-    const double pipeline_ms = stats.output_nam != 0 ? block_ms : 0.0;
-    const double total_latency_ms = i2s_latency_ms + kCodecGroupDelayMs + pipeline_ms;
+    /* Stage B completes synchronously inside the same 64-frame read->write period. */
+    const double total_latency_ms = i2s_latency_ms + kCodecGroupDelayMs;
     const double stage_a_ms =
         (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
     const double stage_b_ms =
@@ -163,11 +230,13 @@ static int cmd_stats(int argc, char **argv)
     printf("in_peak_db %.1f\n", stats.input_peak_db);
     printf("out_peak_db %.1f\n", stats.output_peak_db);
     printf("gain_db %.1f\n", stats.input_gain_db);
+    printf("norm_db %.2f\n", stats.model_norm_db);
+    printf("out_trim_db %.1f\n", stats.output_trim_db);
+    printf("output_db %.2f\n", stats.output_gain_db);
     printf("gate_enabled %d\n", stats.gate_enabled);
     printf("gate_db %.1f\n", stats.gate_threshold_db);
     printf("gate_release_ms %.0f\n", stats.gate_release_ms);
     printf("gate_open %d\n", stats.gate_open);
-    printf("output_db %.2f\n", stats.output_gain_db);
     printf("bypass %d\n", stats.bypass);
     printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
@@ -178,6 +247,7 @@ static int cmd_stats(int argc, char **argv)
     printf("model_loading %d\n", minfo.loading ? 1 : 0);
     printf("model_arch %s\n", minfo.architecture);
     printf("model_channels %d\n", minfo.channels);
+    printf("model_slim %.2f\n", minfo.slim_value);
     printf("model_sr %.0f\n", minfo.sample_rate_hz);
     printf("model_loudness_db %.2f\n", minfo.loudness_db);
     return 0;
@@ -202,7 +272,6 @@ static int cmd_model(int argc, char **argv)
     if (argc == 1) {
         return model_store_load(nullptr);
     }
-    /* Join unquoted tokens so filenames with spaces (e.g. `model Ecstasy 101B Blue.nam`) work. */
     char joined[MODEL_STORE_NAME_MAX + 1] = "";
     size_t pos = 0;
     for (int i = 1; i < argc; ++i) {
@@ -220,16 +289,25 @@ void console_start(void)
 {
     const esp_console_cmd_t gain = {
         .command = "gain",
-        .help = "Input gain in dB, -20 to 20",
+        .help = "Input gain in dB, -20 to 20 (saved in NVS)",
         .hint = "<dB>",
         .func = cmd_gain,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t outgain = {
+        .command = "outgain",
+        .help = "Output trim gain in dB, -20 to 20 (added to loudness normalization, saved in NVS)",
+        .hint = "<dB>",
+        .func = cmd_outgain,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     const esp_console_cmd_t bypass = {
         .command = "bypass",
-        .help = "1 copies I2S RX to I2S TX on the CPU",
+        .help = "1 copies I2S RX to I2S TX on the CPU; 0 runs active Gate/NAM/Gain chain",
         .hint = "<0|1>",
         .func = cmd_bypass,
         .argtable = nullptr,
@@ -247,17 +325,26 @@ void console_start(void)
     };
     const esp_console_cmd_t gate = {
         .command = "gate",
-        .help = "Input noise gate ahead of NAM. Threshold -80 to -20 dB",
+        .help = "Input noise gate ahead of NAM. Threshold -80 to -20 dB (saved in NVS)",
         .hint = "<dB> [release_ms] | on | off",
         .func = cmd_gate,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t slim = {
+        .command = "slim",
+        .help = "SlimmableContainer submodel size: 'lite' (0.0, 3ch) or 'full' (1.0, 8ch)",
+        .hint = "[lite|full|0.0..1.0]",
+        .func = cmd_slim,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     const esp_console_cmd_t stats = {
         .command = "stats",
-        .help = "Blocks, missed deadlines, CPU, latency, peak levels",
-        .hint = nullptr,
+        .help = "Blocks, NAM cycles, missed deadlines, CPU, latency, peak levels (or 'stats reset')",
+        .hint = "[reset]",
         .func = cmd_stats,
         .argtable = nullptr,
         .func_w_context = nullptr,
@@ -291,7 +378,9 @@ void console_start(void)
         .context = nullptr,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&slim));
     ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
