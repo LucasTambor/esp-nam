@@ -25,6 +25,7 @@ static dsp_settings_t s_cur = {
     .eq_bass = 5.0f,
     .eq_mid = 5.0f,
     .eq_treble = 5.0f,
+    .ir_enabled = 1,
 };
 
 static float clampf_range(float v, float lo, float hi)
@@ -61,6 +62,7 @@ static void flush_worker(void *arg)
         (void)nvs_set_i32(h, "eq_bass_t", (int32_t)lroundf(snap.eq_bass * 10.0f));
         (void)nvs_set_i32(h, "eq_mid_t", (int32_t)lroundf(snap.eq_mid * 10.0f));
         (void)nvs_set_i32(h, "eq_treb_t", (int32_t)lroundf(snap.eq_treble * 10.0f));
+        (void)nvs_set_u8(h, "ir_en", snap.ir_enabled ? 1u : 0u);
         (void)nvs_commit(h);
         nvs_close(h);
     }
@@ -105,6 +107,9 @@ void dsp_settings_init(dsp_settings_t *out_initial)
         }
         if (nvs_get_i32(h, "eq_treb_t", &v32) == ESP_OK) {
             s_cur.eq_treble = clampf_range((float)v32 * 0.1f, 0.0f, 10.0f);
+        }
+        if (nvs_get_u8(h, "ir_en", &v8) == ESP_OK) {
+            s_cur.ir_enabled = v8 ? 1 : 0;
         }
         nvs_close(h);
     }
@@ -181,6 +186,17 @@ void dsp_settings_UpdateEq(int enabled, float bass_0_10, float mid_0_10, float t
     s_cur.eq_bass = clampf_range(bass_0_10, 0.0f, 10.0f);
     s_cur.eq_mid = clampf_range(mid_0_10, 0.0f, 10.0f);
     s_cur.eq_treble = clampf_range(treble_0_10, 0.0f, 10.0f);
+    xSemaphoreGive(s_lock);
+    notify_flush();
+}
+
+void dsp_settings_UpdateIrEnabled(int enabled)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cur.ir_enabled = enabled ? 1 : 0;
     xSemaphoreGive(s_lock);
     notify_flush();
 }

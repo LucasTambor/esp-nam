@@ -6,6 +6,7 @@ idf_component_register(
         "console.cpp"
         "dsp_settings.c"
         "model_store.cpp"
+        "ir_store.cpp"
         "sdcard.c"
         "hmi/display_init.c"
         "hmi/ui.cpp"
@@ -15,6 +16,7 @@ idf_component_register(
         nam_amp
         nam_p4
         namb
+        cab_ir
         tone_eq
         es8388_audio
         audio_module

@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "hmi/display_init.h"
 #include "hmi/ui.h"
+#include "ir_store.h"
 #include "model_store.h"
 #include "namb.h"
 #include "nvs_flash.h"
@@ -65,11 +66,13 @@ extern "C" void app_main(void)
     audio_task_set_output_trim_db(initial.output_trim_db);
     audio_task_set_gate(initial.gate_enabled, initial.gate_threshold_db, initial.gate_release_ms);
     audio_task_set_eq(initial.eq_enabled, initial.eq_bass, initial.eq_mid, initial.eq_treble);
+    audio_task_set_ir_enabled(initial.ir_enabled);
     audio_task_set_bypass(1);
 
     sdcard_init();
     model_store_set_initial_slim(initial.slim_value);
     model_store_init();
+    ir_store_init();
 
     lv_display_t *disp = display_init();
     if (disp != nullptr) {
@@ -79,7 +82,7 @@ extern "C" void app_main(void)
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     ESP_LOGI(TAG,
              "Audio engine running. I2S latency %d ms. Commands: gain, outgain, gate, eq, slim, bypass, hw_bypass, "
-             "models, model, stats, sd.",
+             "models, model, irs, ir, stats, sd.",
              i2s_ms);
     console_start();
 }

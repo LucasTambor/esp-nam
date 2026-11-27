@@ -40,7 +40,7 @@ Use 9 DuPont jumper wires between the **J1** 2x20 header on the `ESP32-P4X-Funct
 
 ### 4. MicroSD, Audio & USB Connections
 
-1. Copy one or more `.nam` (standard Neural Amp Modeler v0.5–v0.7 JSON, including Tone3000 `SlimmableContainer` A2 files) or `.namb` amp model files into the **root directory** of a FAT32-formatted **microSD card**, then insert the card into the onboard **MicroSD Card Slot** (back of the `ESP32-P4X-Function-EV-Board`, 4-bit SDMMC Slot 0 on `GPIO39..44` powered via `LDO_VO4`).
+1. Copy one or more `.nam` (standard Neural Amp Modeler v0.5–v0.7 JSON, including Tone3000 `SlimmableContainer` A2 files) or `.namb` amp model files — plus optional `.wav` Cabinet Impulse Response (`IR`) files (`16/24/32-bit PCM` or `32-bit IEEE float`, mono or stereo, e.g. `44.1 kHz` / `48 kHz` / `88.2 kHz` / `96 kHz`) — into the **root directory** of a FAT32-formatted **microSD card**, then insert the card into the onboard **MicroSD Card Slot** (back of the `ESP32-P4X-Function-EV-Board`, 4-bit SDMMC Slot 0 on `GPIO39..44` powered via `LDO_VO4`).
 2. Connect guitar / mono instrument source (3.5 mm TRS) to the **TRS input jack** on `M144`.
 3. Connect stereo headphones (3.5 mm stereo TRS plug) to the **TRRS headphone/headset jack** on `M144`.
 4. Connect the host computer via USB Type-C to the **USB Serial/JTAG** port (`/dev/ttyACM0`) and switch board power **ON**.
@@ -57,36 +57,42 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Exit `idf.py monitor` with `Ctrl+]`.
 
-## ESP-NAM Touchscreen HMI (M6)
+## ESP-NAM Touchscreen HMI (M7 — Complete)
 
-- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` result, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), 3-band EQ status (`ON`/`OFF` + `Bass`/`Mid`/`Treble` dials and dB gains), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
+- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` and `cab_ir_self_test()` results, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), active Cabinet IR (`taps`, sample-rate conversion, `ir_ms`), 3-band EQ status (`ON`/`OFF` + `Bass`/`Mid`/`Treble` dials and dB gains), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
 - **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
 - **6 Rotary Arc Knobs** (double-tap any knob cap or label to reset to default, persisted in NVS):
   - **`Input`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Pre-model input drive.
   - **`Threshold`** (`-80.0` to `-20.0` dB, `0.5 dB` steps, default `-60.0` dB): Input noise gate open threshold (`6 dB` close hysteresis).
-  - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `100 Hz` Low-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
-  - **`Middle`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `800 Hz` Peaking (`-12.0` to `+12.0` dB, `Q = 0.707`).
-  - **`Treble`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-NAM `3200 Hz` High-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `100 Hz` Low-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Middle`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `800 Hz` Peaking (`-12.0` to `+12.0` dB, `Q = 0.707`).
+  - **`Treble`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `3200 Hz` High-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
   - **`Output`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Post-EQ output trim added on top of automatic `-18 dBFS` loudness normalization.
 - **`Noise Gate` Switch & State Badge**: Enables/disables the pre-NAM envelope noise gate (`OPEN` / `MUTED` / `OFF`) and persists in NVS.
-- **`EQ` Switch & State Badge**: Enables/disables the post-NAM 3-band tone stack (`esp_ae_eq`, `ON` / `OFF`) and persists in NVS.
-- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + 3-Band EQ + Output Gain chain (`ACTIVE CHAIN`).
-- **NAM Model Selector Bar** (bottom row):
+- **`EQ` Switch & State Badge**: Enables/disables the 3-band tone stack (`esp_ae_eq`, `ON` / `OFF`) and persists in NVS.
+- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + Cabinet IR + 3-Band EQ + Output Gain chain (`ACTIVE CHAIN`).
+- **NAM Model Selector Bar** (top footer row):
   - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active model (`nam/model` in NVS).
   - **Right `P4 PIE 8ch` / `A2 3ch LITE` Toggle Button**: Switches `SlimmableContainer` v0.7.0 models between real-time 8-channel `NAM-P4 PIE` mode (`slim 1.0`, default) and 3-channel float mode (`slim 0.0`).
+- **Cabinet IR Selector Bar** (bottom footer row):
+  - **Folder Button / `Select IR...` Field**: Opens the touch-scrollable modal browser listing `/sdcard/*.wav` Cabinet IR files with `Rescan`.
+  - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active `.wav` Cabinet IR (`nam/ir` in NVS).
+  - **Right `TAPS` / `IR ON` (`IR MUTED`) Button**: Displays active FIR tap count (`<= 1024` taps = `21.33 ms`) and sample-rate conversion status; tap to A/B toggle Cabinet IR `ON` <-> `MUTED` without unloading (`nam/ir_en` in NVS).
 - **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard`.
 
 ## Serial Console (`nam>`)
 
 - `models`: Mount `/sdcard` and list sorted `.nam` and `.namb` files with `[1..N]` indices and file sizes.
 - `model` / `model <file.nam|index|none>`: Query active model metadata (`engine`, `p4cache`, `rms_error`), load a `.nam`/`.namb` model live (auto-calibrating and writing `/sdcard/<file>.p4cache` on first 8-channel A2-Full load), or pass `none` to unload.
+- `irs`: Mount `/sdcard` and list sorted `.wav` Cabinet IR files with `[1..N]` indices and file sizes.
+- `ir` / `ir <file.wav|index|on|off|none>`: Query active Cabinet IR metadata (`taps`, `wav_sr`, `esp_ae_rate_cvt` resampling, `passband_norm`), load a `.wav` IR from `/sdcard`, toggle `on`/`off`, or pass `none` to unload (`nam/ir` in NVS).
 - `slim` / `slim <lite|full|0.0..1.0>`: Query or switch `SlimmableContainer` submodel size (`full` = `1.0` 8ch `NAM-P4 PIE`, `lite` = `0.0` 3ch float), persisted in NVS.
 - `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB, persisted in NVS).
 - `outgain` / `outgain <dB>`: Query or set user output trim (`-20.0` to `20.0` dB added to loudness normalization, persisted in NVS).
 - `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release, persisted in NVS).
-- `eq` / `eq <bass> <mid> <treble>` / `eq flat` / `eq on` / `eq off`: Query or configure the post-NAM 3-band EQ (`0.0` to `10.0` dials -> `-12.0` to `+12.0` dB at `100 Hz` / `800 Hz` / `3200 Hz`, `5.0` = `0.0` dB flat, persisted in NVS).
-- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + EQ + Gain chain).
+- `eq` / `eq <bass> <mid> <treble>` / `eq flat` / `eq on` / `eq off`: Query or configure the 3-band EQ (`0.0` to `10.0` dials -> `-12.0` to `+12.0` dB at `100 Hz` / `800 Hz` / `3200 Hz`, `5.0` = `0.0` dB flat, persisted in NVS).
+- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + Cab IR + EQ + Gain chain).
 - `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback.
 - `sd`: Mount microSD card at `/sdcard` and print capacity, free space, and root directory files.
 - `stats` / `stats reset`: Print (or reset) cycle counters, `process_ms`, `nam_played`, `missed`, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.

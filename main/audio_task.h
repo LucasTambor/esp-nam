@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cab_ir.h"
 #include "dsp.h"
 #include "esp_codec_dev.h"
 
@@ -16,6 +17,7 @@ struct audio_task_stats {
     uint32_t budget_cycles;
     uint32_t stage_a_cycles;
     uint32_t stage_b_cycles;
+    uint32_t ir_cycles;
     float input_gain_db;
     float model_norm_db;
     float output_trim_db;
@@ -30,6 +32,8 @@ struct audio_task_stats {
     float eq_bass;
     float eq_mid;
     float eq_treble;
+    int ir_enabled;
+    int output_ir;
     int bypass;
     int output_nam;
     int cpu0_busy_pct;
@@ -44,12 +48,17 @@ void audio_task_set_bypass(int bypass);
 void audio_task_set_gate(int enabled, float threshold_db, float release_ms);
 /* 3-band EQ: 0.0..10.0 maps linearly to -12..+12 dB (5.0 flat). */
 void audio_task_set_eq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10);
+/* Enable or bypass the loaded Cabinet IR without unloading it. */
+void audio_task_set_ir_enabled(int enabled);
 void audio_task_reset_perf_stats(void);
 void audio_task_copy_stats(audio_task_stats *out);
 
-/* Stop submitting NAM jobs and wait until both stages are outside the engine.
+/* Stop submitting NAM/IR jobs and wait until both stages are outside the engine.
  * The DAC keeps the input copy. Returns false if that wait exceeds 2 s. */
 bool audio_task_hold_nam(void);
 
 /* Publish a DSP model with its loudness normalization gain (dB). */
 void audio_task_release_nam(nam::DSP *dsp, float model_norm_db);
+
+/* Atomically swap the active Cabinet IR while holding the audio engine. Returns previous pointer for freeing. */
+bool audio_task_swap_cab_ir(cab_ir_t *next_ir, cab_ir_t **prev_ir_out);

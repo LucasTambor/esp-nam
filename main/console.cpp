@@ -3,6 +3,7 @@
 #include "audio_task.h"
 #include "board_audio.h"
 #include "dsp_settings.h"
+#include "ir_store.h"
 #include "model_store.h"
 #include "sdcard.h"
 #include "tone_eq.h"
@@ -268,6 +269,8 @@ static int cmd_stats(int argc, char **argv)
         (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
     const double stage_b_ms =
         (stats.stage_b_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_b_cycles) * 1000.0) / cpu_hz;
+    const double ir_ms =
+        (stats.ir_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.ir_cycles) * 1000.0) / cpu_hz;
     printf("cpu_hz %lu\n", static_cast<unsigned long>(cpu_hz));
     printf("blocks %lu\n", static_cast<unsigned long>(stats.blocks));
     printf("nam_blocks %lu\n", static_cast<unsigned long>(stats.nam_blocks));
@@ -278,8 +281,10 @@ static int cmd_stats(int argc, char **argv)
     printf("cycles_mean %lu\n", static_cast<unsigned long>(stats.cycles_mean));
     printf("stage_a_cycles %lu\n", static_cast<unsigned long>(stats.stage_a_cycles));
     printf("stage_b_cycles %lu\n", static_cast<unsigned long>(stats.stage_b_cycles));
+    printf("ir_cycles %lu\n", static_cast<unsigned long>(stats.ir_cycles));
     printf("stage_a_ms %.3f\n", stage_a_ms);
     printf("stage_b_ms %.3f\n", stage_b_ms);
+    printf("ir_ms %.3f\n", ir_ms);
     printf("budget_cycles %lu\n", static_cast<unsigned long>(stats.budget_cycles));
     printf("process_ms %.2f\n", process_ms);
     printf("i2s_latency_ms %.2f\n", i2s_latency_ms);
@@ -300,9 +305,11 @@ static int cmd_stats(int argc, char **argv)
     printf("eq_bass %.1f\n", stats.eq_bass);
     printf("eq_mid %.1f\n", stats.eq_mid);
     printf("eq_treble %.1f\n", stats.eq_treble);
+    printf("ir_enabled %d\n", stats.ir_enabled);
     printf("bypass %d\n", stats.bypass);
     printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
+    printf("output_ir %d\n", stats.output_ir);
 
     model_store_info_t minfo = {};
     model_store_get_info(&minfo);
@@ -317,6 +324,17 @@ static int cmd_stats(int argc, char **argv)
     printf("model_rms_error %.6f\n", minfo.rms_error);
     printf("model_sr %.0f\n", minfo.sample_rate_hz);
     printf("model_loudness_db %.2f\n", minfo.loudness_db);
+
+    ir_store_info_t irinfo = {};
+    ir_store_get_info(&irinfo);
+    printf("cab_ir_self_test %s (max_abs_err %.7f)\n", irinfo.self_test_ok ? "pass" : "fail", irinfo.self_test_max_err);
+    printf("ir %s\n", irinfo.name);
+    printf("ir_loading %d\n", irinfo.loading ? 1 : 0);
+    printf("ir_taps %lu\n", static_cast<unsigned long>(irinfo.active_taps));
+    printf("ir_wav_sr %.0f\n", irinfo.wav_sample_rate_hz);
+    printf("ir_resampled %d\n", irinfo.resampled ? 1 : 0);
+    printf("ir_sram %d\n", irinfo.in_sram ? 1 : 0);
+    printf("ir_norm_db %.2f\n", irinfo.norm_gain_db);
     return 0;
 }
 
@@ -350,6 +368,48 @@ static int cmd_model(int argc, char **argv)
         pos += static_cast<size_t>(written);
     }
     return model_store_load(joined);
+}
+
+static int cmd_irs(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return ir_store_list();
+}
+
+static int cmd_ir(int argc, char **argv)
+{
+    if (argc == 1) {
+        return ir_store_load(nullptr);
+    }
+    if (argc == 2) {
+        if (strcasecmp(argv[1], "on") == 0) {
+            audio_task_set_ir_enabled(1);
+            dsp_settings_UpdateIrEnabled(1);
+            return ir_store_load(nullptr);
+        }
+        if (strcasecmp(argv[1], "off") == 0 || strcasecmp(argv[1], "mute") == 0) {
+            audio_task_set_ir_enabled(0);
+            dsp_settings_UpdateIrEnabled(0);
+            return ir_store_load(nullptr);
+        }
+        if (strcasecmp(argv[1], "none") == 0 || strcasecmp(argv[1], "clear") == 0) {
+            return ir_store_load("none");
+        }
+    }
+    char joined[IR_STORE_NAME_MAX + 1] = "";
+    size_t pos = 0;
+    for (int i = 1; i < argc; ++i) {
+        const int written = snprintf(joined + pos, sizeof(joined) - pos, "%s%s", (i > 1) ? " " : "", argv[i]);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(joined) - pos) {
+            printf("ir filename too long (max %d chars)\n", IR_STORE_NAME_MAX);
+            return 1;
+        }
+        pos += static_cast<size_t>(written);
+    }
+    audio_task_set_ir_enabled(1);
+    dsp_settings_UpdateIrEnabled(1);
+    return ir_store_load(joined);
 }
 
 void console_start(void)
@@ -453,6 +513,24 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t irs = {
+        .command = "irs",
+        .help = "List .wav Cabinet Impulse Response files on /sdcard",
+        .hint = nullptr,
+        .func = cmd_irs,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    const esp_console_cmd_t ir = {
+        .command = "ir",
+        .help = "Load .wav Cabinet IR by filename or index, 'on'/'off' to toggle, or 'none' to clear",
+        .hint = "[<file.wav|index|on|off|none>]",
+        .func = cmd_ir,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
@@ -464,6 +542,8 @@ void console_start(void)
     ESP_ERROR_CHECK(esp_console_cmd_register(&sd));
     ESP_ERROR_CHECK(esp_console_cmd_register(&models));
     ESP_ERROR_CHECK(esp_console_cmd_register(&model));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&irs));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&ir));
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();

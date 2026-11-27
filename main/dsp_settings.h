@@ -17,9 +17,10 @@ typedef struct {
     float eq_bass;
     float eq_mid;
     float eq_treble;
+    int ir_enabled;
 } dsp_settings_t;
 
-/* Load persisted Gain/Gate/EQ/Slim settings from NVS (or defaults) and start low-priority flush worker. */
+/* Load persisted Gain/Gate/EQ/IR/Slim settings from NVS (or defaults) and start low-priority flush worker. */
 void dsp_settings_init(dsp_settings_t *out_initial);
 
 /* Queue debounced NVS persistence (non-blocking, safe from UI/console tasks). */
@@ -28,6 +29,7 @@ void dsp_settings_UpdateOutputTrim(float db);
 void dsp_settings_UpdateGate(int enabled, float threshold_db, float release_ms);
 void dsp_settings_UpdateSlim(float slim_value);
 void dsp_settings_UpdateEq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10);
+void dsp_settings_UpdateIrEnabled(int enabled);
 
 #ifdef __cplusplus
 }

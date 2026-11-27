@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nam_amp.h"
 #include "nam_p4.h"
@@ -52,6 +53,11 @@ static std::atomic<uint32_t> s_eq_treble_bits{0x40a00000u}; /* 5.0f */
 static std::atomic<uint32_t> s_eq_gen{1};
 static uint32_t s_applied_eq_gen = 0;
 static bool s_prev_eq_active = false;
+
+static cab_ir_t *s_cab_ir = nullptr;
+static std::atomic<uint32_t> s_ir_enabled{1};
+static bool s_prev_ir_active = false;
+static SemaphoreHandle_t s_swap_mutex = nullptr;
 static std::atomic<uint32_t> s_gate_open_bits{0};
 static std::atomic<uint32_t> s_gate_close_bits{0};
 static std::atomic<uint32_t> s_gate_release_bits{0};
@@ -72,8 +78,10 @@ static std::atomic<uint32_t> s_io_errors{0};
 static std::atomic<uint32_t> s_cycles_max{0};
 static std::atomic<uint32_t> s_stage_a_mean{0};
 static std::atomic<uint32_t> s_stage_b_mean{0};
+static std::atomic<uint32_t> s_ir_cycles_mean{0};
 static std::atomic<uint32_t> s_reset_cycles{0};
 static std::atomic<uint32_t> s_output_nam{0};
+static std::atomic<uint32_t> s_output_ir{0};
 static std::atomic<uint32_t> s_in_peak_bits{0};
 static std::atomic<uint32_t> s_out_peak_bits{0};
 static float s_in_peak_env = 0.0f;
@@ -377,6 +385,11 @@ void audio_task_set_eq(int enabled, float bass_0_10, float mid_0_10, float trebl
     s_eq_gen.fetch_add(1u, std::memory_order_release);
 }
 
+void audio_task_set_ir_enabled(int enabled)
+{
+    s_ir_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
+}
+
 static void apply_post_eq_and_trim(float *mono, int16_t *out_pcm)
 {
     const bool eq_on = s_eq_enabled.load(std::memory_order_relaxed) != 0;
@@ -409,6 +422,7 @@ void audio_task_reset_perf_stats(void)
     s_cycles_max.store(0, std::memory_order_relaxed);
     s_stage_a_mean.store(0, std::memory_order_relaxed);
     s_stage_b_mean.store(0, std::memory_order_relaxed);
+    s_ir_cycles_mean.store(0, std::memory_order_relaxed);
     s_nam_blocks.store(0, std::memory_order_relaxed);
     s_nam_played.store(0, std::memory_order_relaxed);
     s_missed.store(0, std::memory_order_relaxed);
@@ -428,6 +442,7 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->cycles_max = s_cycles_max.load(std::memory_order_relaxed);
     out->stage_a_cycles = s_stage_a_mean.load(std::memory_order_relaxed);
     out->stage_b_cycles = s_stage_b_mean.load(std::memory_order_relaxed);
+    out->ir_cycles = s_ir_cycles_mean.load(std::memory_order_relaxed);
     out->cycles_mean = out->stage_a_cycles > out->stage_b_cycles ? out->stage_a_cycles : out->stage_b_cycles;
     out->budget_cycles = s_budget;
     out->input_gain_db = bits_to_float(s_gain_db_bits.load(std::memory_order_relaxed));
@@ -444,6 +459,8 @@ void audio_task_copy_stats(audio_task_stats *out)
     out->eq_bass = bits_to_float(s_eq_bass_bits.load(std::memory_order_relaxed));
     out->eq_mid = bits_to_float(s_eq_mid_bits.load(std::memory_order_relaxed));
     out->eq_treble = bits_to_float(s_eq_treble_bits.load(std::memory_order_relaxed));
+    out->ir_enabled = static_cast<int>(s_ir_enabled.load(std::memory_order_relaxed));
+    out->output_ir = static_cast<int>(s_output_ir.load(std::memory_order_relaxed));
     out->bypass = static_cast<int>(s_bypass.load(std::memory_order_relaxed));
     out->output_nam = static_cast<int>(s_output_nam.load(std::memory_order_relaxed));
 
@@ -458,15 +475,21 @@ static void stage_b_task(void *arg)
 {
     (void)arg;
     uint64_t cycles_sum = 0;
+    uint64_t ir_cycles_sum = 0;
     uint32_t cycles_count = 0;
+    uint32_t ir_cycles_count = 0;
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (s_reset_cycles.exchange(0, std::memory_order_acq_rel) != 0) {
             cycles_sum = 0;
+            ir_cycles_sum = 0;
             cycles_count = 0;
+            ir_cycles_count = 0;
         }
         if (s_fallback_job.load(std::memory_order_acquire) != 0) {
             nam::DSP *dsp = s_dsp;
+            cab_ir_t *ir = s_cab_ir;
+            const bool ir_on = (ir != nullptr) && (s_ir_enabled.load(std::memory_order_relaxed) != 0);
             uint32_t cycles = 0;
             if (dsp != nullptr) {
                 const int rc = nam_amp_process_f32(
@@ -477,6 +500,23 @@ static void stage_b_task(void *arg)
                     cycles = 0;
                 }
             }
+            if (ir_on) {
+                if (!s_prev_ir_active) {
+                    cab_ir_reset(ir);
+                }
+                const uint32_t ir_t0 = esp_cpu_get_cycle_count();
+                cab_ir_process_f32(ir, s_job_out_f32, kFrames);
+                const uint32_t ir_cyc = esp_cpu_get_cycle_count() - ir_t0;
+                cycles += ir_cyc;
+                ir_cycles_sum += ir_cyc;
+                ir_cycles_count++;
+                s_ir_cycles_mean.store(static_cast<uint32_t>(ir_cycles_sum / ir_cycles_count),
+                                       std::memory_order_relaxed);
+            } else {
+                s_ir_cycles_mean.store(0, std::memory_order_relaxed);
+            }
+            s_prev_ir_active = ir_on;
+
             note_max(cycles);
             cycles_sum += cycles;
             cycles_count++;
@@ -516,6 +556,7 @@ static void audio_task(void *arg)
         const bool held = s_hold.load(std::memory_order_acquire) != 0;
         const bool run_dsp = s_dsp != nullptr && !bypass && !held;
         bool nam_ready = false;
+        bool ir_ready = false;
 
         if (run_dsp) {
             s_stage_a_busy.store(1, std::memory_order_release);
@@ -549,6 +590,7 @@ static void audio_task(void *arg)
                     memcpy(post_buf, s_job_out_f32, sizeof(post_buf));
                     apply_post_eq_and_trim(post_buf, output);
                     nam_ready = true;
+                    ir_ready = (s_cab_ir != nullptr) && (s_ir_enabled.load(std::memory_order_relaxed) != 0);
                     s_nam_played.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     if (gated) {
@@ -579,7 +621,8 @@ static void audio_task(void *arg)
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
             s_stage_a_busy.store(0, std::memory_order_release);
-        } else if (!bypass) {
+        } else if (!bypass && !held) {
+            s_stage_a_busy.store(1, std::memory_order_release);
             const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
             for (int i = 0; i < kFrames; i++) {
                 s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
@@ -592,12 +635,29 @@ static void audio_task(void *arg)
             for (int i = 0; i < kFrames; i++) {
                 s_stage_in[i] *= in_gain;
             }
+            cab_ir_t *ir = s_cab_ir;
+            const bool ir_on = (ir != nullptr) && (s_ir_enabled.load(std::memory_order_relaxed) != 0);
+            if (ir_on) {
+                if (!s_prev_ir_active) {
+                    cab_ir_reset(ir);
+                }
+                const uint32_t ir_t0 = esp_cpu_get_cycle_count();
+                cab_ir_process_f32(ir, s_stage_in, kFrames);
+                const uint32_t ir_cyc = esp_cpu_get_cycle_count() - ir_t0;
+                s_ir_cycles_mean.store(ir_cyc, std::memory_order_relaxed);
+                ir_ready = true;
+            } else {
+                s_ir_cycles_mean.store(0, std::memory_order_relaxed);
+            }
+            s_prev_ir_active = ir_on;
             apply_post_eq_and_trim(s_stage_in, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
+            s_stage_a_busy.store(0, std::memory_order_release);
         } else {
             s_prev_eq_active = false;
+            s_prev_ir_active = false;
             s_gate_is_open.store(1, std::memory_order_relaxed);
             copy_left_to_dual_mono(input, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
@@ -617,6 +677,7 @@ static void audio_task(void *arg)
 
         s_blocks.fetch_add(1, std::memory_order_relaxed);
         s_output_nam.store(nam_ready ? 1u : 0u, std::memory_order_relaxed);
+        s_output_ir.store(ir_ready ? 1u : 0u, std::memory_order_relaxed);
     }
 }
 
@@ -634,8 +695,16 @@ static void silence_idle_watchdog(void)
     }
 }
 
+static void ensure_swap_mutex(void)
+{
+    if (s_swap_mutex == nullptr) {
+        s_swap_mutex = xSemaphoreCreateMutex();
+    }
+}
+
 void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db)
 {
+    ensure_swap_mutex();
     s_dev = dev;
     s_dsp = dsp;
     s_model_norm_db_bits.store(float_to_bits(model_norm_db), std::memory_order_relaxed);
@@ -643,7 +712,7 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
 
     const uint32_t cpu_hz = esp_clk_cpu_freq();
     s_budget = static_cast<uint32_t>((static_cast<uint64_t>(cpu_hz) * kFrames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
-    s_wait_budget = (s_budget * 7u) / 8u;
+    s_wait_budget = (s_budget * 15u) / 16u;
     audio_task_set_input_gain_db(0.0f);
     audio_task_set_output_trim_db(0.0f);
     audio_task_set_bypass(1);
@@ -654,8 +723,10 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
         }
     }
     audio_task_set_eq(1, 5.0f, 5.0f, 5.0f);
+    audio_task_set_ir_enabled(1);
     nam::namb_set_parallel_fn(parallel_dispatch);
     nam_p4_set_parallel_runner(p4_parallel_runner);
+    cab_ir_set_parallel_runner(p4_parallel_runner);
     silence_idle_watchdog();
 
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -674,6 +745,8 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
 
 bool audio_task_hold_nam(void)
 {
+    ensure_swap_mutex();
+    xSemaphoreTake(s_swap_mutex, portMAX_DELAY);
     if (s_audio_task == nullptr) {
         return true;
     }
@@ -682,6 +755,7 @@ bool audio_task_hold_nam(void)
     while (s_stage_a_busy.load(std::memory_order_acquire) != 0 || s_stage_b_busy.load(std::memory_order_acquire) != 0) {
         if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(2000)) {
             s_hold.store(0, std::memory_order_release);
+            xSemaphoreGive(s_swap_mutex);
             return false;
         }
         vTaskDelay(1);
@@ -692,8 +766,36 @@ bool audio_task_hold_nam(void)
 void audio_task_release_nam(nam::DSP *dsp, float model_norm_db)
 {
     s_dsp = dsp;
+    if (s_cab_ir != nullptr) {
+        cab_ir_reset(s_cab_ir);
+    }
     s_model_norm_db_bits.store(float_to_bits(model_norm_db), std::memory_order_relaxed);
     refresh_output_gain_linear();
     audio_task_reset_perf_stats();
     s_hold.store(0, std::memory_order_release);
+    if (s_swap_mutex != nullptr) {
+        xSemaphoreGive(s_swap_mutex);
+    }
+}
+
+bool audio_task_swap_cab_ir(cab_ir_t *next_ir, cab_ir_t **prev_ir_out)
+{
+    if (!audio_task_hold_nam()) {
+        return false;
+    }
+    cab_ir_t *prev = s_cab_ir;
+    if (next_ir != nullptr) {
+        cab_ir_reset(next_ir);
+    }
+    s_cab_ir = next_ir;
+    s_prev_ir_active = false;
+    audio_task_reset_perf_stats();
+    s_hold.store(0, std::memory_order_release);
+    if (s_swap_mutex != nullptr) {
+        xSemaphoreGive(s_swap_mutex);
+    }
+    if (prev_ir_out != nullptr) {
+        *prev_ir_out = prev;
+    }
+    return true;
 }
