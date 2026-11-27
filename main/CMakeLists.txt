@@ -8,6 +8,7 @@ idf_component_register(
         "model_store.cpp"
         "ir_store.cpp"
         "sdcard.c"
+        "usb_audio.c"
         "hmi/display_init.c"
         "hmi/ui.cpp"
     INCLUDE_DIRS "."
@@ -20,6 +21,7 @@ idf_component_register(
         tone_eq
         es8388_audio
         audio_module
+        uac_audio
         console
         espressif__esp32_p4_function_ev_board_noglib
         espressif__esp_lcd_touch_gt911

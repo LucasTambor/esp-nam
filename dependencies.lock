@@ -455,7 +455,7 @@ dependencies:
       require: private
       version: '>=5.5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -465,6 +465,34 @@ dependencies:
     - esp32h4
     - linux
     version: 1.6.1
+  espressif/usb_host_uac:
+    component_hash: 02f7e669b4dae033347e4523acaed4b8c402290a887878d396811c4bee47cc46
+    dependencies:
+    - name: espressif/cmake_utilities
+      registry_url: https://components.espressif.com
+      require: private
+      version: 0.5.*
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/usb
+      registry_url: https://components.espressif.com
+      require: public
+      rules:
+      - if: idf_version >=6.0
+      - if: target not in ["linux"]
+      version: ^1.0.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32s31
+    - esp32p4
+    - esp32h4
+    - linux
+    version: 1.5.0
   espressif/usb_host_uvc:
     component_hash: f20c4e4dea50536e2e29daaf589b5f5984402284c155867daef27d6b64869f78
     dependencies:
@@ -538,8 +566,10 @@ direct_dependencies:
 - espressif/esp32_p4_function_ev_board_noglib
 - espressif/esp_audio_effects
 - espressif/esp_lvgl_adapter
+- espressif/usb
+- espressif/usb_host_uac
 - idf
 - lvgl/lvgl
-manifest_hash: 20d813853ae0e8266e96b97654184f7fc16853934a3db5d821477be8d32b02f9
+manifest_hash: 666473313b3cabd4698c9fca44bf4526c11bf120b68b4d4c581a16c8a21494c9
 target: esp32p4
 version: 3.0.0

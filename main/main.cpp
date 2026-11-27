@@ -14,6 +14,7 @@
 #include "namb.h"
 #include "nvs_flash.h"
 #include "sdcard.h"
+#include "usb_audio.h"
 #include "version.h"
 
 static const char *TAG = "esp-nam";
@@ -85,6 +86,11 @@ extern "C" void app_main(void)
     audio_task_set_usb_input_channel(initial.usb_in_ch);
     audio_task_set_usb_output_volume(initial.usb_out_vol);
     audio_task_set_bypass(1);
+
+    const esp_err_t usb_err = usb_audio_init();
+    if (usb_err != ESP_OK) {
+        ESP_LOGW(TAG, "USB Host UAC init failed: %s", esp_err_to_name(usb_err));
+    }
 
     sdcard_init();
     model_store_set_initial_slim(initial.slim_value);

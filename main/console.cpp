@@ -7,12 +7,15 @@
 #include "model_store.h"
 #include "sdcard.h"
 #include "tone_eq.h"
+#include "usb_audio.h"
 
 #include "esp_console.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_private/esp_clk.h"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -257,13 +260,44 @@ static void print_audio_status(void)
 {
     audio_task_stats stats = {};
     audio_task_copy_stats(&stats);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
+
     printf("i2s_codec %s\n", stats.i2s_available ? "online (ES8388 @ 0x10)" : "offline (fallback to usb)");
     printf("in_route  pref=%s active=%s%s\n", route_name(stats.in_route_pref), route_name(stats.in_route_active),
            (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
     printf("out_route pref=%s active=%s%s\n", route_name(stats.out_route_pref), route_name(stats.out_route_active),
            (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
-    printf("usb_rx    disconnected (ch=%d)\n", stats.usb_in_ch);
-    printf("usb_tx    disconnected (vol=%d%%)\n", stats.usb_out_vol);
+    printf("usb_host  %s\n", uac.initialized ? "ready (OTG_HS Type-A)" : "offline");
+
+    if (uac.rx.connected && uac.rx.format_supported) {
+        printf("usb_rx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
+               " Hz, %u-bit/%uB, %uch, sel_ch=%d, streaming=%d)\n",
+               uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num, uac.rx.alt_setting,
+               uac.rx.sample_rate_hz, uac.rx.bit_resolution, uac.rx.subframe_size, uac.rx.channels, stats.usb_in_ch,
+               uac.rx.streaming ? 1 : 0);
+    } else if (uac.rx.connected) {
+        printf("usb_rx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+               uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num);
+    } else {
+        printf("usb_rx    disconnected (sel_ch=%d)\n", stats.usb_in_ch);
+    }
+
+    if (uac.tx.connected && uac.tx.format_supported) {
+        printf("usb_tx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
+               " Hz, %u-bit/%uB, %uch, vol=%d%%, streaming=%d)\n",
+               uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num, uac.tx.alt_setting,
+               uac.tx.sample_rate_hz, uac.tx.bit_resolution, uac.tx.subframe_size, uac.tx.channels, stats.usb_out_vol,
+               uac.tx.streaming ? 1 : 0);
+    } else if (uac.tx.connected) {
+        printf("usb_tx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+               uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num);
+    } else {
+        printf("usb_tx    disconnected (vol=%d%%)\n", stats.usb_out_vol);
+    }
+
+    const size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    printf("l2mem_dma_free %lu\n", static_cast<unsigned long>(dma_free));
 }
 
 static int parse_route_arg(const char *arg, int *out_route)
@@ -411,6 +445,10 @@ static int cmd_stats(int argc, char **argv)
     printf("out_route %s (pref %s)\n", route_name(stats.out_route_active), route_name(stats.out_route_pref));
     printf("usb_in_ch %d\n", stats.usb_in_ch);
     printf("usb_out_vol %d\n", stats.usb_out_vol);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
+    printf("usb_rx_conn %d\n", (uac.rx.connected && uac.rx.format_supported) ? 1 : 0);
+    printf("usb_tx_conn %d\n", (uac.tx.connected && uac.tx.format_supported) ? 1 : 0);
     printf("output_nam %d\n", stats.output_nam);
     printf("output_ir %d\n", stats.output_ir);
 
