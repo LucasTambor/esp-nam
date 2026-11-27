@@ -16,6 +16,7 @@
 #include "nam_p4.h"
 #include "namb.h"
 #include "tone_eq.h"
+#include "usb_audio.h"
 
 #include <atomic>
 #include <cmath>
@@ -424,12 +425,14 @@ void audio_task_set_usb_input_channel(int ch_1_based)
 {
     const int ch = ch_1_based == 2 ? 2 : 1;
     s_usb_in_ch.store(ch, std::memory_order_relaxed);
+    usb_audio_set_input_channel(ch);
 }
 
 void audio_task_set_usb_output_volume(int vol_0_100)
 {
     const int vol = vol_0_100 < 0 ? 0 : (vol_0_100 > 100 ? 100 : vol_0_100);
     s_usb_out_vol.store(vol, std::memory_order_relaxed);
+    usb_audio_set_output_volume(vol);
 }
 
 static void apply_post_eq_and_trim_f32(float *mono)
@@ -468,6 +471,7 @@ void audio_task_reset_perf_stats(void)
     s_nam_played.store(0, std::memory_order_relaxed);
     s_missed.store(0, std::memory_order_relaxed);
     s_reset_cycles.store(1, std::memory_order_release);
+    usb_audio_reset_stats();
 }
 
 void audio_task_copy_stats(audio_task_stats *out)
@@ -611,6 +615,7 @@ static void audio_task(void *arg)
         const int eff_in = i2s_hw ? in_pref : AUDIO_ROUTE_USB;
         const int eff_out = i2s_hw ? out_pref : AUDIO_ROUTE_USB;
         const bool use_i2s = i2s_hw && (eff_in == AUDIO_ROUTE_I2S || eff_out == AUDIO_ROUTE_I2S);
+        usb_audio_set_routing_active(eff_in == AUDIO_ROUTE_USB, eff_out == AUDIO_ROUTE_USB);
 
         if (use_i2s) {
             if (!prev_use_i2s) {
@@ -651,12 +656,12 @@ static void audio_task(void *arg)
         }
 
         if (eff_in == AUDIO_ROUTE_I2S) {
+            usb_audio_discard_rx();
             for (int i = 0; i < kFrames; i++) {
                 mono_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
             }
         } else {
-            /* USB RX ring reader plugs here in Milestone 3; silent until USB stream active. */
-            memset(mono_in, 0, sizeof(mono_in));
+            (void)usb_audio_read_rx_f32(mono_in, kFrames);
         }
 
         const bool bypass = s_bypass.load(std::memory_order_relaxed) != 0;
@@ -764,7 +769,8 @@ static void audio_task(void *arg)
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            /* USB TX ring writer plugs here in Milestone 3. Mute ES8388 DAC if I2S RX is pacing the loop. */
+            usb_audio_write_tx_f32(mono_out, kFrames);
+            /* Mute ES8388 DAC if I2S RX is pacing the loop. */
             if (use_i2s) {
                 memset(output, 0, sizeof(output));
                 if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {

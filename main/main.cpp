@@ -75,6 +75,11 @@ extern "C" void app_main(void)
     nam::activations::Activation::enable_fast_tanh();
     nam::namb_init();
 
+    const esp_err_t usb_err = usb_audio_init();
+    if (usb_err != ESP_OK) {
+        ESP_LOGW(TAG, "USB Host UAC init failed: %s", esp_err_to_name(usb_err));
+    }
+
     audio_task_start(dev, nullptr, 0.0f);
     audio_task_set_input_gain_db(initial.input_gain_db);
     audio_task_set_output_trim_db(initial.output_trim_db);
@@ -86,11 +91,6 @@ extern "C" void app_main(void)
     audio_task_set_usb_input_channel(initial.usb_in_ch);
     audio_task_set_usb_output_volume(initial.usb_out_vol);
     audio_task_set_bypass(1);
-
-    const esp_err_t usb_err = usb_audio_init();
-    if (usb_err != ESP_OK) {
-        ESP_LOGW(TAG, "USB Host UAC init failed: %s", esp_err_to_name(usb_err));
-    }
 
     sdcard_init();
     model_store_set_initial_slim(initial.slim_value);

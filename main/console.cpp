@@ -272,10 +272,11 @@ static void print_audio_status(void)
 
     if (uac.rx.connected && uac.rx.format_supported) {
         printf("usb_rx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
-               " Hz, %u-bit/%uB, %uch, sel_ch=%d, streaming=%d)\n",
+               " Hz, %u-bit/%uB, %uch, sel_ch=%d, streaming=%d, fill=%" PRIu32 "f, underruns=%" PRIu32
+               ", overruns=%" PRIu32 ")\n",
                uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num, uac.rx.alt_setting,
                uac.rx.sample_rate_hz, uac.rx.bit_resolution, uac.rx.subframe_size, uac.rx.channels, stats.usb_in_ch,
-               uac.rx.streaming ? 1 : 0);
+               uac.rx.streaming ? 1 : 0, uac.rx.ring_fill_frames, uac.rx.underruns, uac.rx.overruns);
     } else if (uac.rx.connected) {
         printf("usb_rx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
                uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num);
@@ -285,10 +286,11 @@ static void print_audio_status(void)
 
     if (uac.tx.connected && uac.tx.format_supported) {
         printf("usb_tx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
-               " Hz, %u-bit/%uB, %uch, vol=%d%%, streaming=%d)\n",
+               " Hz, %u-bit/%uB, %uch, vol=%d%%, streaming=%d, fill=%" PRIu32 "f, underruns=%" PRIu32
+               ", overruns=%" PRIu32 ")\n",
                uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num, uac.tx.alt_setting,
                uac.tx.sample_rate_hz, uac.tx.bit_resolution, uac.tx.subframe_size, uac.tx.channels, stats.usb_out_vol,
-               uac.tx.streaming ? 1 : 0);
+               uac.tx.streaming ? 1 : 0, uac.tx.ring_fill_frames, uac.tx.underruns, uac.tx.overruns);
     } else if (uac.tx.connected) {
         printf("usb_tx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
                uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num);
@@ -387,16 +389,23 @@ static int cmd_stats(int argc, char **argv)
     }
     audio_task_stats stats = {};
     audio_task_copy_stats(&stats);
+    uac_audio_status_t uac = {};
+    usb_audio_get_status(&uac);
     const uint32_t cpu_hz = static_cast<uint32_t>(esp_clk_cpu_freq());
     const double process_ms =
         (stats.cycles_mean == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    const bool using_i2s = stats.i2s_available != 0 &&
-                           (stats.in_route_active == AUDIO_ROUTE_I2S || stats.out_route_active == AUDIO_ROUTE_I2S);
+    const bool in_i2s = stats.i2s_available != 0 && stats.in_route_active == AUDIO_ROUTE_I2S;
+    const bool out_i2s = stats.i2s_available != 0 && stats.out_route_active == AUDIO_ROUTE_I2S;
+    const bool using_i2s = in_i2s || out_i2s;
     const double i2s_latency_ms = using_i2s ? (BOARD_AUDIO_DMA_DESC * block_ms) : 0.0;
-    constexpr double kCodecGroupDelayMs = 0.60;
-    /* Stage B completes synchronously inside the same 64-frame read->write period. */
-    const double total_latency_ms = using_i2s ? (i2s_latency_ms + kCodecGroupDelayMs) : block_ms;
+    constexpr double kHalfCodecDelayMs = 0.30;
+    constexpr double kUsbUrbMs = 2.00;
+    double in_lat_ms = in_i2s ? (block_ms + kHalfCodecDelayMs)
+                              : (kUsbUrbMs + (1000.0 * uac.rx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
+    double out_lat_ms = out_i2s ? (block_ms + kHalfCodecDelayMs)
+                                : ((1000.0 * uac.tx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ + 3.0 * kUsbUrbMs);
+    const double total_latency_ms = in_lat_ms + out_lat_ms + (using_i2s ? 0.0 : block_ms);
     const double stage_a_ms =
         (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
     const double stage_b_ms =
@@ -445,10 +454,12 @@ static int cmd_stats(int argc, char **argv)
     printf("out_route %s (pref %s)\n", route_name(stats.out_route_active), route_name(stats.out_route_pref));
     printf("usb_in_ch %d\n", stats.usb_in_ch);
     printf("usb_out_vol %d\n", stats.usb_out_vol);
-    uac_audio_status_t uac = {};
-    usb_audio_get_status(&uac);
     printf("usb_rx_conn %d\n", (uac.rx.connected && uac.rx.format_supported) ? 1 : 0);
     printf("usb_tx_conn %d\n", (uac.tx.connected && uac.tx.format_supported) ? 1 : 0);
+    printf("usb_rx_streaming %d\n", uac.rx.streaming ? 1 : 0);
+    printf("usb_tx_streaming %d\n", uac.tx.streaming ? 1 : 0);
+    printf("usb_underruns %lu\n", static_cast<unsigned long>(uac.rx.underruns + uac.tx.underruns));
+    printf("usb_overruns %lu\n", static_cast<unsigned long>(uac.rx.overruns + uac.tx.overruns));
     printf("output_nam %d\n", stats.output_nam);
     printf("output_ir %d\n", stats.output_ir);
 
