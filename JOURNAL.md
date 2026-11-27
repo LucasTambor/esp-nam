@@ -4,6 +4,30 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-26 — `nam_p4` `MALLOC_CAP_INTERNAL` spilled into LP `RTCRAM` and starved `SDMMC` DMA
+
+- Symptom: Loading an 8-channel `NAM-P4 PIE` model logged `SPIRAM fallback for p4_hist`, `sdmmc_cmd: allocate_dma_buf: not enough mem, err=0x101`, and `rms_error 0.114..0.152` on silicon even though the exact same `nam_p4_a2.cpp` class achieved `rms_error 0.000080..0.000175` on host and `nam_p4_self_test` passed with `max_lsb_diff = 0` on `L2MEM`.
+- Root cause: `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` at `buffer_height = 20` consumed `120 KiB` of HP `L2MEM` (`RETENT_RAM`), leaving `144 KiB` of `L2MEM` plus `31 KiB` of LP `RTCRAM` (`0x50108xxx`) and `7 KiB` of `SPM` (`0x30100xxx`). Allocating `SramBuf` with `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT` (without `MALLOC_CAP_DMA`) exhausted `L2MEM` (starving `sdmmc_write_blocks` of 512-byte DMA buffers) and placed middle layer buffers into `RTCRAM`/`SPM`, which are not accessible to 128-bit HP PIE vector loads.
+- Fix: Switch `display_init.c` to `DOUBLE_PARTIAL` with `buffer_height = 10` (freeing `80 KiB` of `L2MEM`), size `NamP4A2Model` history rings to `max_lookback + mbs` (`121.9 KiB` total), allocate `SramBuf` strictly with `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT` while preserving a `24 KiB` `L2MEM` DMA reserve for `SDMMC`, and bump `NAM_P4_CACHE_VERSION` to `3`.
+- Files: `main/hmi/display_init.c`, `components/nam_p4/nam_p4_a2.cpp`, `components/nam_p4/p4_a2_kernels.S`, `components/nam_p4/include/nam_p4.h`
+- Validation: pass. 8-channel `NAM-P4 PIE` runs at `cycles_mean 402426` (`1.006 ms`), `cycles_max 407839` (`1.020 ms`), `nam_played 2300 / 2300`, `missed 0`, `io_errors 0`, `output_nam 1`, `total_latency_ms 3.27`, `rms_error 0.000146` (`Deluxe Reverb`) / `0.000177` (`Ecstasy 101B Blue`), `.p4cache` saved and restored in `709.0 ms` across reset with `92471` bytes internal heap free.
+
+### 2026-11-26 — `nam_p4` `l1x1_w` quantization clipped when `LeakyReLU` shrank negative `z`
+
+- Symptom: On `Fender Deluxe Reverb ... - Nano-ReLU.nam`, `nam_p4` calibrated `rms_error 0.086038` (`> 0.001` target).
+- Root cause: Layers with large negative pre-activation bias had small `Sz[li]` (sized for pre-activation `max |z|`), while `LeakyReLU(0.01)` attenuated negative excursions `100x` so `Sx[li+1]` was `~1000x` larger than `Sz[li]`. `Sx[li+1] / Sz[li]` pushed `shift_1x1` to the lower clamp `1` and saturated `l1x1_w` at `32767`.
+- Fix: Forward-bound `Sz[li]` and `Sx[li+1]` during calibration so `shift_z` and `shift_1x1` stay `>= 2` without weight clipping, guard `SetMaxBufferSize` against duplicate allocation on `Reset()`, and bump `NAM_P4_CACHE_VERSION` to invalidate old `.p4cache` files.
+- Files: `components/nam_p4/include/nam_p4.h`, `components/nam_p4/nam_p4_a2.cpp`
+- Validation: pass. Silicon `rms_error` measured `0.000146` (`Deluxe Reverb`) and `0.000177` (`Ecstasy 101B Blue`).
+
+### 2026-11-26 — Electrical microphonic feedback squeal on `M144` + `ES8388`
+
+- Symptom: High-gain NAM models exhibited a microphonic positive-feedback oscillation in the headphones even with no acoustic microphone connected.
+- Root cause: Three electrical paths on the `M5Stack Module Audio` (`M144`) coupled headphone output back into `ES8388` `LIN1`: (1) the TRRS jack (`J2`) routes stereo TRS headphone sleeve return current (`I_L + I_R`) through `U6` (`FSUSB42MUX`, `~6.5 ohm`), which is AC-coupled via `C9` into `MIC_MONO_IN` (`LIN1`); (2) `STM32G030` register `0x00 = 1` (`LIN_MIC_PU_EN`) enabled the `Q1`/`Q2` `3.3 kOhm` electret bias pull-up from `AUDIO_VDD` (shared with the codec output rail) onto the `J1` input tip; and (3) `ES8388` input PGA was set to `+24 dB` (`16x`), adding `24 dB` of loop gain while `LOUT1`/`ROUT1` were at `0 dB` (`0x1E`) in-phase (`I_L + I_R = 2 * I_L`).
+- Fix: Disable `M144` electret mic bias (`0x00 = 0x00`, keeping `J1` AC-coupled via `R9`/`C14` to `LIN1`); set `ES8388` input PGA to `0.0 dB` unity (`0x09 = 0x00`) and disable ALC (`0x12 = 0x00`); enable `DAC_INVR` + `ClickFree` (`0x1C = 0x18`) to invert `ROUT1` `180 deg` with matched `-9 dB` `LOUT1`/`ROUT1` (`0x2E = 0x18`, `0x2F = 0x18`) and `LOUT2`/`ROUT2` powered off (`0x04 = 0x30`) while driving identical dual-mono samples on both I2S TX channels in all modes so `I_L + I_R == 0` cancels `U6` sleeve return current.
+- Files: `components/es8388_audio/es8388_audio.c`, `main/board_audio.c`, `main/main.cpp`, `main/audio_task.cpp`, `ARCHITECTURE.md`
+- Validation: pass. Microphonic feedback oscillation eliminated across clean and high-gain 8-channel models.
+
 ### 2026-11-26 — 3-channel A2-Lite `.nam` misses 1.333 ms deadline under PSRAM XIP + LCD DMA
 
 - Symptom: On `Ecstasy 101B Blue.nam` (`SlimmableContainer`), `slim lite` (`3ch`) measured `cycles_mean 630841` (`1.58 ms` > `466666`-cycle wait budget), leaving `nam_played 0`, `output_nam 0`, and `missed 2208`, while `slim full` (`8ch` float baseline) measured `3899268` cycles (`9.75 ms`).

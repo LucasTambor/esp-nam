@@ -243,11 +243,15 @@ static int cmd_stats(int argc, char **argv)
 
     model_store_info_t minfo = {};
     model_store_get_info(&minfo);
+    printf("pie_self_test %s (max_lsb_diff %d)\n", minfo.pie_self_test_ok ? "pass" : "fail", minfo.pie_self_test_diff);
+    printf("engine %s\n", minfo.engine);
     printf("model %s\n", minfo.name);
     printf("model_loading %d\n", minfo.loading ? 1 : 0);
     printf("model_arch %s\n", minfo.architecture);
     printf("model_channels %d\n", minfo.channels);
     printf("model_slim %.2f\n", minfo.slim_value);
+    printf("model_p4cache %d\n", minfo.from_p4cache ? 1 : 0);
+    printf("model_rms_error %.6f\n", minfo.rms_error);
     printf("model_sr %.0f\n", minfo.sample_rate_hz);
     printf("model_loudness_db %.2f\n", minfo.loudness_db);
     return 0;

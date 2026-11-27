@@ -20,7 +20,7 @@ static dsp_settings_t s_cur = {
     .gate_threshold_db = -60.0f,
     .gate_release_ms = 120.0f,
     .gate_enabled = 1,
-    .slim_value = 0.0f,
+    .slim_value = 1.0f,
 };
 
 static float clampf_range(float v, float lo, float hi)
@@ -52,7 +52,7 @@ static void flush_worker(void *arg)
         (void)nvs_set_i32(h, "gate_thr_t", (int32_t)lroundf(snap.gate_threshold_db * 10.0f));
         (void)nvs_set_i32(h, "gate_rel_ms", (int32_t)lroundf(snap.gate_release_ms));
         (void)nvs_set_u8(h, "gate_en", snap.gate_enabled ? 1u : 0u);
-        (void)nvs_set_u8(h, "slim_pct", (uint8_t)lroundf(clampf_range(snap.slim_value, 0.0f, 1.0f) * 100.0f));
+        (void)nvs_set_u8(h, "slim_v5", (uint8_t)lroundf(clampf_range(snap.slim_value, 0.0f, 1.0f) * 100.0f));
         (void)nvs_commit(h);
         nvs_close(h);
     }
@@ -83,7 +83,7 @@ void dsp_settings_init(dsp_settings_t *out_initial)
         if (nvs_get_u8(h, "gate_en", &v8) == ESP_OK) {
             s_cur.gate_enabled = v8 ? 1 : 0;
         }
-        if (nvs_get_u8(h, "slim_pct", &v8) == ESP_OK && v8 <= 100) {
+        if (nvs_get_u8(h, "slim_v5", &v8) == ESP_OK && v8 <= 100) {
             s_cur.slim_value = (float)v8 * 0.01f;
         }
         nvs_close(h);

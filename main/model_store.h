@@ -18,10 +18,17 @@ typedef struct {
     bool has_error;
     bool has_loudness;
     bool is_slimmable;
+    bool is_p4_pie;
+    bool from_p4cache;
+    bool pie_self_test_ok;
+    int pie_self_test_diff;
+    int loading_pct;
     char name[MODEL_STORE_NAME_MAX + 1];
     char pending_name[MODEL_STORE_NAME_MAX + 1];
+    char loading_stage[64];
     char error_msg[96];
     char architecture[40];
+    char engine[24];
     int channels;
     int submodel_count;
     uint32_t weight_count;
@@ -29,6 +36,7 @@ typedef struct {
     float loudness_db;
     float output_gain_db;
     float slim_value;
+    float rms_error;
     float load_ms;
     uint32_t heap_internal_free;
     uint32_t heap_spiram_free;
@@ -37,7 +45,7 @@ typedef struct {
 /* Set initial slimmable size (0.0..1.0) before model_store_init() restores NVS model. */
 void model_store_set_initial_slim(float slim_value);
 
-/* Start background model loader task and queue async NVS restore (`nam/model`). */
+/* Run boot-time nam_p4_self_test(), start background worker, and queue NVS restore (`nam/model`). */
 void model_store_init(void);
 
 /* Fast non-blocking snapshot of current model state and metadata for HMI/CLI. */

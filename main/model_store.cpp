@@ -1,5 +1,6 @@
 #include "model_store.h"
 
+#include "a2_esp_s3.h"
 #include "audio_task.h"
 #include "board_audio.h"
 #include "bsp/esp-bsp.h"
@@ -7,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nam_amp.h"
+#include "nam_p4.h"
 #include "namb.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -21,8 +23,8 @@
 #include <NAM/nam_file.h>
 #include <NAM/slimmable.h>
 #include <NAM/wavenet/a2_fast.h>
-#include "a2_esp_s3.h"
 #include <namb/get_dsp_namb.h>
+#include <namb/namb_format.h>
 
 #include <algorithm>
 #include <cctype>
@@ -44,6 +46,7 @@ static const char *TAG = "model_store";
 static constexpr const char *kNvsNamespace = "nam";
 static constexpr const char *kNvsKey = "model";
 static constexpr int kMaxSubmodels = 8;
+static constexpr uint32_t kA2FullWeightCount = 12146u;
 
 enum class ReqKind : uint8_t {
     None = 0,
@@ -71,6 +74,12 @@ struct ParsedMeta {
     SubmodelMeta subs[kMaxSubmodels];
 };
 
+struct EngineBuildOutcome {
+    bool is_p4_pie = false;
+    bool from_p4cache = false;
+    float rms_error = 0.0f;
+};
+
 static SemaphoreHandle_t s_state_lock = nullptr;
 static TaskHandle_t s_worker_task = nullptr;
 static std::unique_ptr<nam::DSP> s_live;
@@ -80,7 +89,7 @@ static model_store_info_t s_info = {};
 static ReqKind s_req_kind = ReqKind::None;
 static char s_req_name[MODEL_STORE_NAME_MAX + 1] = "";
 static int s_req_delta = 0;
-static float s_slim_target = 0.0f;
+static float s_slim_target = 1.0f;
 static uint32_t s_req_seq = 0;
 static uint32_t s_done_seq = 0;
 
@@ -95,6 +104,7 @@ static void ensure_locks(void)
         s_state_lock = xSemaphoreCreateMutex();
         snprintf(s_info.name, sizeof(s_info.name), "none");
         snprintf(s_info.architecture, sizeof(s_info.architecture), "none");
+        snprintf(s_info.engine, sizeof(s_info.engine), "Idle");
         s_info.slim_value = s_slim_target;
         s_info.heap_internal_free = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         s_info.heap_spiram_free = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -104,6 +114,30 @@ static void ensure_locks(void)
 static void worker_yield(void)
 {
     vTaskDelay(1);
+}
+
+static void on_loading_progress(int pct, const char *stage)
+{
+    if (s_state_lock == nullptr) {
+        return;
+    }
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_info.loading_pct = pct;
+    if (stage != nullptr) {
+        snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "%s (%d%%)", stage, pct);
+    }
+    xSemaphoreGive(s_state_lock);
+}
+
+static void set_loading_stage(int pct, const char *stage)
+{
+    if (s_state_lock == nullptr) {
+        return;
+    }
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_info.loading_pct = pct;
+    snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "%s", stage != nullptr ? stage : "");
+    xSemaphoreGive(s_state_lock);
 }
 
 static void log_heap(const char *step)
@@ -180,6 +214,31 @@ static void nvs_erase_model(void)
     nvs_erase_key(handle, kNvsKey);
     nvs_commit(handle);
     nvs_close(handle);
+}
+
+static bool read_p4cache_file(const std::string &cache_path, NamP4CalibrationBlob *out)
+{
+    FILE *fp = fopen(cache_path.c_str(), "rb");
+    if (fp == nullptr) {
+        return false;
+    }
+    const size_t n = fread(out, 1, sizeof(*out), fp);
+    fclose(fp);
+    return n == sizeof(*out) && out->magic == NAM_P4_CACHE_MAGIC && out->version == NAM_P4_CACHE_VERSION;
+}
+
+static void write_p4cache_file(const std::string &cache_path, const NamP4CalibrationBlob &blob)
+{
+    FILE *fp = fopen(cache_path.c_str(), "wb");
+    if (fp == nullptr) {
+        ESP_LOGW(TAG, "could not write %s", cache_path.c_str());
+        return;
+    }
+    const size_t n = fwrite(&blob, 1, sizeof(blob), fp);
+    fclose(fp);
+    if (n == sizeof(blob)) {
+        ESP_LOGI(TAG, "saved calibration cache %s (%u bytes)", cache_path.c_str(), static_cast<unsigned>(sizeof(blob)));
+    }
 }
 
 static int extract_arch_channels(const std::string &arch, const nlohmann::json &cfg)
@@ -319,41 +378,80 @@ static void apply_json_metadata(nam::DSP &dsp, const nam::ModelMetadata &meta)
     }
 }
 
-/* Instantiate 3-channel A2 WaveNet models in internal SRAM + IRAM (A2EspS3Model<3>)
- * for dual-core real-time execution, while leaving 8-channel A2 on NAM Core float in M4. */
-static std::unique_ptr<nam::DSP> build_nam_dsp_from_json(const nlohmann::json &j)
+static std::unique_ptr<nam::DSP> instantiate_p4_a2_with_cache(std::vector<float> weights, double sample_rate,
+                                                              const std::string &model_path,
+                                                              EngineBuildOutcome *outcome)
 {
-    const std::string arch = j.value("architecture", std::string(""));
-    const nam::ModelMetadata meta = extract_json_metadata(j);
-
-    if (arch == "WaveNet" && j.contains("config") && j["config"].is_object()) {
-        int a2_ch = 0;
-        if (nam::wavenet::a2_fast::is_a2_shape(j["config"], &a2_ch) && a2_ch == 3) {
-            nam::verify_config_version(meta.version);
-            std::vector<float> weights = j.at("weights").get<std::vector<float>>();
-            return nam::create_dsp(nam::wavenet::a2_esp_s3::create_a2_esp_s3_config(3, meta.sample_rate),
-                                   std::move(weights), meta);
-        }
+    const std::string cache_path = model_path + ".p4cache";
+    NamP4CalibrationBlob cached{};
+    const bool had_file = read_p4cache_file(cache_path, &cached);
+    if (had_file) {
+        set_loading_stage(70, "Restoring .p4cache");
     }
 
+    NamP4CalibrationBlob produced{};
+    auto dsp = nam_p4_create_a2_full(std::move(weights), sample_rate, had_file ? &cached : nullptr, &produced,
+                                     worker_yield, on_loading_progress);
+
+    const bool cache_matched = had_file && (cached.weights_crc32 == produced.weights_crc32);
+    if (!cache_matched) {
+        write_p4cache_file(cache_path, produced);
+    }
+
+    outcome->is_p4_pie = true;
+    outcome->from_p4cache = cache_matched;
+    outcome->rms_error = produced.rms_error;
+    return dsp;
+}
+
+static std::unique_ptr<nam::DSP> build_nam_dsp_from_json(const nlohmann::json &j, const std::string &model_path,
+                                                         float slim_val, ParsedMeta *meta, EngineBuildOutcome *outcome)
+{
+    const std::string arch = j.value("architecture", std::string(""));
+    nam::ModelMetadata top_meta = extract_json_metadata(j);
+
+    /* For SlimmableContainer, instantiate ONLY the active submodel so internal SRAM holds one engine. */
     if (arch == "SlimmableContainer" && j.contains("config") && j["config"].is_object() &&
         j["config"].contains("submodels") && j["config"]["submodels"].is_array() &&
         !j["config"]["submodels"].empty()) {
-        nam::verify_config_version(meta.version);
+        nam::verify_config_version(top_meta.version);
         const auto &subs_json = j["config"]["submodels"];
-        std::vector<nam::container::Submodel> subs;
-        subs.reserve(subs_json.size());
-        for (const auto &entry : subs_json) {
-            const double max_val = entry.at("max_value").get<double>();
-            auto child = build_nam_dsp_from_json(entry.at("model"));
-            subs.push_back({max_val, std::move(child)});
-            worker_yield();
+        const int sel = resolve_slim_submodel_index(*meta, slim_val);
+        const int clamped_sel = std::clamp(sel, 0, static_cast<int>(subs_json.size()) - 1);
+        const auto &active_json = subs_json[clamped_sel].at("model");
+
+        if (clamped_sel < kMaxSubmodels && meta->subs[clamped_sel].channels > 0) {
+            meta->channels = meta->subs[clamped_sel].channels;
         }
-        auto container = std::make_unique<nam::container::ContainerModel>(std::move(subs), meta.sample_rate);
-        apply_json_metadata(*container, meta);
-        return container;
+        auto dsp = build_nam_dsp_from_json(active_json, model_path, slim_val, meta, outcome);
+        if (clamped_sel < kMaxSubmodels && meta->subs[clamped_sel].has_loudness) {
+            dsp->SetLoudness(meta->subs[clamped_sel].loudness);
+        } else if (!dsp->HasLoudness()) {
+            apply_json_metadata(*dsp, top_meta);
+        }
+        return dsp;
     }
 
+    if (arch == "WaveNet" && j.contains("config") && j["config"].is_object()) {
+        int a2_ch = 0;
+        if (nam::wavenet::a2_fast::is_a2_shape(j["config"], &a2_ch)) {
+            nam::verify_config_version(top_meta.version);
+            const double sr = top_meta.sample_rate > 0.0 ? top_meta.sample_rate : 48000.0;
+            std::vector<float> weights = j.at("weights").get<std::vector<float>>();
+            if (a2_ch == 8) {
+                auto dsp = instantiate_p4_a2_with_cache(std::move(weights), sr, model_path, outcome);
+                apply_json_metadata(*dsp, top_meta);
+                return dsp;
+            }
+            if (a2_ch == 3) {
+                set_loading_stage(75, "Prewarming A2 3ch float");
+                return nam::create_dsp(nam::wavenet::a2_esp_s3::create_a2_esp_s3_config(3, sr), std::move(weights),
+                                       top_meta);
+            }
+        }
+    }
+
+    set_loading_stage(75, "Constructing NAM Core float DSP");
     nam::dspData data;
     nam::DspLoadOptions opts;
     opts.prewarm = false;
@@ -401,6 +499,41 @@ static void inspect_namb_bytes(const uint8_t *data, size_t size, ParsedMeta *met
     }
 }
 
+static std::unique_ptr<nam::DSP> try_build_namb_p4(const uint8_t *data, size_t size, const ParsedMeta &meta,
+                                                   const std::string &model_path, EngineBuildOutcome *outcome)
+{
+    if (size < 84 || data[80] != nam::namb::ARCH_WAVENET || meta.channels != 8 ||
+        meta.weight_count != kA2FullWeightCount) {
+        return nullptr;
+    }
+
+    uint32_t magic = 0;
+    uint32_t weights_offset = 0;
+    memcpy(&magic, data, sizeof(magic));
+    memcpy(&weights_offset, data + 12, sizeof(weights_offset));
+    if (magic != nam::namb::MAGIC || weights_offset + meta.weight_count * sizeof(float) > size) {
+        return nullptr;
+    }
+
+    /* Extract sample_rate and loudness from the 48-byte NAMB metadata block at offset 32. */
+    uint8_t meta_flags = data[36];
+    double sr = 48000.0;
+    double loudness = 0.0;
+    memcpy(&sr, data + 40, sizeof(sr));
+    memcpy(&loudness, data + 48, sizeof(loudness));
+    if (sr <= 0.0) {
+        sr = 48000.0;
+    }
+
+    const float *w_ptr = reinterpret_cast<const float *>(data + weights_offset);
+    std::vector<float> weights(w_ptr, w_ptr + meta.weight_count);
+    auto dsp = instantiate_p4_a2_with_cache(std::move(weights), sr, model_path, outcome);
+    if ((meta_flags & nam::namb::META_HAS_LOUDNESS) != 0) {
+        dsp->SetLoudness(loudness);
+    }
+    return dsp;
+}
+
 static std::vector<uint8_t> read_binary_file(const char *path)
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -442,9 +575,14 @@ static void apply_cleared_state(bool erase_nvs, bool force_bypass, const char *e
     s_info.loading = false;
     s_info.has_loudness = false;
     s_info.is_slimmable = false;
+    s_info.is_p4_pie = false;
+    s_info.from_p4cache = false;
+    s_info.loading_pct = 0;
+    s_info.loading_stage[0] = '\0';
     snprintf(s_info.name, sizeof(s_info.name), "none");
     s_info.pending_name[0] = '\0';
     snprintf(s_info.architecture, sizeof(s_info.architecture), "none");
+    snprintf(s_info.engine, sizeof(s_info.engine), "Idle");
     s_info.channels = 0;
     s_info.submodel_count = 0;
     s_info.weight_count = 0;
@@ -452,6 +590,7 @@ static void apply_cleared_state(bool erase_nvs, bool force_bypass, const char *e
     s_info.loudness_db = 0.0f;
     s_info.output_gain_db = 0.0f;
     s_info.slim_value = s_slim_target;
+    s_info.rms_error = 0.0f;
     s_info.load_ms = 0.0f;
     s_info.heap_internal_free = free_int;
     s_info.heap_spiram_free = free_psram;
@@ -463,25 +602,6 @@ static void apply_cleared_state(bool erase_nvs, bool force_bypass, const char *e
         s_info.error_msg[0] = '\0';
     }
     xSemaphoreGive(s_state_lock);
-}
-
-static void apply_slim_to_dsp(nam::DSP &dsp, ParsedMeta &meta, float slim_val)
-{
-    auto *slim = dynamic_cast<nam::SlimmableModel *>(&dsp);
-    if (slim != nullptr) {
-        meta.is_slimmable = true;
-        dsp.SetPrewarmOnReset(false);
-        slim->SetSlimmableSize(static_cast<double>(slim_val));
-        if (meta.submodel_count > 1) {
-            const int sel = resolve_slim_submodel_index(meta, slim_val);
-            if (meta.subs[sel].channels > 0) {
-                meta.channels = meta.subs[sel].channels;
-            }
-            if (meta.subs[sel].has_loudness) {
-                dsp.SetLoudness(meta.subs[sel].loudness);
-            }
-        }
-    }
 }
 
 static void perform_load(const char *name, bool clear_nvs_on_missing)
@@ -501,9 +621,11 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
         return;
     }
 
-    float slim_val = 0.0f;
+    float slim_val = 1.0f;
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
     s_info.loading = true;
+    s_info.loading_pct = 5;
+    snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Reading %s...", name);
     s_info.has_error = false;
     s_info.error_msg[0] = '\0';
     snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", name);
@@ -525,7 +647,6 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
         return;
     }
 
-    /* Detach and free previous DSP before parsing the next one so PSRAM never doubles. */
     if (!audio_task_hold_nam()) {
         xSemaphoreTake(s_state_lock, portMAX_DELAY);
         s_info.loading = false;
@@ -540,6 +661,7 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
 
     const int64_t t0 = esp_timer_get_time();
     ParsedMeta meta = {};
+    EngineBuildOutcome outcome = {};
     std::unique_ptr<nam::DSP> next;
 
     try {
@@ -547,13 +669,16 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
             std::vector<uint8_t> raw = read_binary_file(path);
             inspect_namb_bytes(raw.data(), raw.size(), &meta);
             worker_yield();
-            next = nam::get_dsp_namb(raw.data(), raw.size());
+            next = try_build_namb_p4(raw.data(), raw.size(), meta, path_str, &outcome);
+            if (!next) {
+                next = nam::get_dsp_namb(raw.data(), raw.size());
+            }
         } else {
             {
                 nlohmann::json j = nam::validate_nam_file(std::filesystem::path(path));
                 inspect_nam_json(j, &meta);
                 worker_yield();
-                next = build_nam_dsp_from_json(j);
+                next = build_nam_dsp_from_json(j, path_str, slim_val, &meta, &outcome);
             }
             worker_yield();
         }
@@ -565,8 +690,15 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
             next->SetLoudness(meta.fallback_loudness);
         }
 
-        apply_slim_to_dsp(*next, meta, slim_val);
-        nam_amp_prepare(*next, static_cast<double>(BOARD_AUDIO_SAMPLE_RATE_HZ), BOARD_AUDIO_BLOCK_FRAMES, worker_yield);
+        set_loading_stage(95, "Finalizing audio buffers");
+        if (outcome.is_p4_pie) {
+            /* NamP4A2Model already applied its exact calibrated/cached prewarm state. */
+            next->SetPrewarmOnReset(false);
+            next->Reset(static_cast<double>(BOARD_AUDIO_SAMPLE_RATE_HZ), BOARD_AUDIO_BLOCK_FRAMES);
+        } else {
+            nam_amp_prepare(*next, static_cast<double>(BOARD_AUDIO_SAMPLE_RATE_HZ), BOARD_AUDIO_BLOCK_FRAMES,
+                            worker_yield);
+        }
     } catch (const std::exception &err) {
         ESP_LOGE(TAG, "load %s failed: %s", name, err.what());
         apply_cleared_state(true, true, err.what());
@@ -596,13 +728,18 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
     s_info.loaded = true;
     s_info.loading = false;
+    s_info.loading_pct = 100;
+    s_info.loading_stage[0] = '\0';
     s_info.has_error = false;
     s_info.error_msg[0] = '\0';
     s_info.has_loudness = has_loud;
     s_info.is_slimmable = meta.is_slimmable;
+    s_info.is_p4_pie = outcome.is_p4_pie;
+    s_info.from_p4cache = outcome.from_p4cache;
     snprintf(s_info.name, sizeof(s_info.name), "%s", name);
     s_info.pending_name[0] = '\0';
     snprintf(s_info.architecture, sizeof(s_info.architecture), "%s", meta.architecture);
+    snprintf(s_info.engine, sizeof(s_info.engine), "%s", outcome.is_p4_pie ? "NAM-P4 PIE" : "NAM Core Float");
     s_info.channels = meta.channels;
     s_info.submodel_count = meta.submodel_count;
     s_info.weight_count = meta.weight_count;
@@ -610,59 +747,44 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
     s_info.loudness_db = loud_db;
     s_info.output_gain_db = norm_gain_db;
     s_info.slim_value = slim_val;
+    s_info.rms_error = outcome.rms_error;
     s_info.load_ms = load_ms;
     s_info.heap_internal_free = free_int;
     s_info.heap_spiram_free = free_psram;
     xSemaphoreGive(s_state_lock);
 
-    ESP_LOGI(TAG,
-             "live \"%s\" | arch %s | ch %d (slim %.2f) | weights %lu | sr %.0f Hz | loudness %s%.2f dB | "
-             "norm_gain %.2f dB | %.1f ms | heap internal %u spiram %u",
-             name, meta.architecture, meta.channels, slim_val, static_cast<unsigned long>(meta.weight_count),
-             sr_hz > 0.0 ? sr_hz : 48000.0, has_loud ? "" : "n/a ", loud_db, norm_gain_db, load_ms,
-             static_cast<unsigned>(free_int), static_cast<unsigned>(free_psram));
+    if (outcome.is_p4_pie) {
+        ESP_LOGI(TAG,
+                 "live \"%s\" | engine NAM-P4 PIE (%s) | rms_error %.6f | ch %d | loudness %.2f dB | norm_gain %.2f dB "
+                 "| %.1f ms | heap internal %u spiram %u",
+                 name, outcome.from_p4cache ? ".p4cache" : "calibrated", outcome.rms_error, meta.channels, loud_db,
+                 norm_gain_db, load_ms, static_cast<unsigned>(free_int), static_cast<unsigned>(free_psram));
+    } else {
+        ESP_LOGI(TAG,
+                 "live \"%s\" | engine NAM Core Float | arch %s | ch %d (slim %.2f) | loudness %.2f dB | norm_gain "
+                 "%.2f dB | %.1f ms | heap internal %u spiram %u",
+                 name, meta.architecture, meta.channels, slim_val, loud_db, norm_gain_db, load_ms,
+                 static_cast<unsigned>(free_int), static_cast<unsigned>(free_psram));
+    }
 }
 
 static void perform_set_slim(float slim_val)
 {
+    char cur_name[MODEL_STORE_NAME_MAX + 1] = "";
+    bool reload_needed = false;
+
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
     s_slim_target = slim_val;
     s_info.slim_value = slim_val;
-    const bool has_model = (s_live != nullptr);
+    if (s_info.loaded && s_info.is_slimmable) {
+        snprintf(cur_name, sizeof(cur_name), "%s", s_info.name);
+        reload_needed = true;
+    }
     xSemaphoreGive(s_state_lock);
 
-    if (!has_model) {
-        return;
+    if (reload_needed) {
+        perform_load(cur_name, false);
     }
-    if (dynamic_cast<nam::SlimmableModel *>(s_live.get()) == nullptr) {
-        return;
-    }
-
-    if (!audio_task_hold_nam()) {
-        ESP_LOGW(TAG, "audio hold timed out for slim %.2f", slim_val);
-        return;
-    }
-
-    const int64_t t0 = esp_timer_get_time();
-    apply_slim_to_dsp(*s_live, s_live_meta, slim_val);
-    nam_amp_prepare(*s_live, static_cast<double>(BOARD_AUDIO_SAMPLE_RATE_HZ), BOARD_AUDIO_BLOCK_FRAMES, worker_yield);
-    const float prep_ms = static_cast<float>((esp_timer_get_time() - t0) / 1000.0);
-
-    const bool has_loud = s_live->HasLoudness();
-    const float loud_db = has_loud ? static_cast<float>(s_live->GetLoudness()) : 0.0f;
-    const float norm_gain_db = nam_amp_output_gain_db(*s_live);
-    audio_task_release_nam(s_live.get(), norm_gain_db);
-
-    xSemaphoreTake(s_state_lock, portMAX_DELAY);
-    s_info.channels = s_live_meta.channels;
-    s_info.has_loudness = has_loud;
-    s_info.loudness_db = loud_db;
-    s_info.output_gain_db = norm_gain_db;
-    s_info.slim_value = slim_val;
-    xSemaphoreGive(s_state_lock);
-
-    ESP_LOGI(TAG, "slim %.2f active -> %d ch | loudness %.2f dB | norm_gain %.2f dB (%.1f ms)", slim_val,
-             s_live_meta.channels, loud_db, norm_gain_db, prep_ms);
 }
 
 int model_store_scan_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files)
@@ -765,7 +887,7 @@ static void model_worker_task(void *arg)
             ReqKind kind = ReqKind::None;
             char target[MODEL_STORE_NAME_MAX + 1] = "";
             int delta = 0;
-            float slim_val = 0.0f;
+            float slim_val = 1.0f;
             uint32_t seq = 0;
 
             xSemaphoreTake(s_state_lock, portMAX_DELAY);
@@ -824,8 +946,20 @@ void model_store_init(void)
     ensure_locks();
     nam::namb_init();
 
+    int max_diff = 0;
+    const bool pie_ok = nam_p4_self_test(&max_diff);
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_info.pie_self_test_ok = pie_ok;
+    s_info.pie_self_test_diff = max_diff;
+    xSemaphoreGive(s_state_lock);
+
+    if (pie_ok) {
+        ESP_LOGI(TAG, "nam_p4 Xesppie self-test PASS (max_lsb_diff=%d)", max_diff);
+    } else {
+        ESP_LOGE(TAG, "nam_p4 Xesppie self-test FAIL (max_lsb_diff=%d)", max_diff);
+    }
+
     if (s_worker_task == nullptr) {
-        /* Internal SRAM stack keeps NVS flash writes and SDMMC DMA transfers safe. */
         xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
     }
 
@@ -869,6 +1003,8 @@ esp_err_t model_store_request_load(const char *name)
     s_req_seq++;
     if (strcmp(name, "none") != 0) {
         s_info.loading = true;
+        s_info.loading_pct = 0;
+        snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Queued %s...", name);
         s_info.has_error = false;
         snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", name);
     }
@@ -893,6 +1029,8 @@ esp_err_t model_store_request_step(int delta)
     s_req_delta = delta;
     s_req_seq++;
     s_info.loading = true;
+    s_info.loading_pct = 0;
+    snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Scanning SD...");
     s_info.has_error = false;
     snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", delta > 0 ? "next..." : "previous...");
     xSemaphoreGive(s_state_lock);
@@ -913,6 +1051,13 @@ esp_err_t model_store_request_slim(float slim_value)
     s_slim_target = clamped;
     s_req_kind = ReqKind::SetSlim;
     s_req_seq++;
+    if (s_info.loaded && s_info.is_slimmable) {
+        s_info.loading = true;
+        s_info.loading_pct = 5;
+        snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", s_info.name);
+        snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Switching to %s...",
+                 clamped < 0.5f ? "3ch LITE" : "8ch FULL PIE");
+    }
     xSemaphoreGive(s_state_lock);
 
     xTaskNotifyGive(s_worker_task);
@@ -951,12 +1096,13 @@ int model_store_set_slim_sync(float slim_value)
     xSemaphoreGive(s_state_lock);
 
     xTaskNotifyGive(s_worker_task);
-    wait_worker_seq(wait_seq, 10000);
+    wait_worker_seq(wait_seq, 30000);
 
     model_store_info_t info = {};
     model_store_get_info(&info);
     if (info.loaded) {
-        printf("slim %.2f (%s, %d ch)\n", info.slim_value, info.slim_value < 0.5f ? "lite" : "full", info.channels);
+        printf("slim %.2f (%s, %d ch, engine %s)\n", info.slim_value, info.slim_value < 0.5f ? "lite" : "full",
+               info.channels, info.engine);
     } else {
         printf("slim %.2f (saved for next slimmable model)\n", info.slim_value);
     }
@@ -992,7 +1138,7 @@ int model_store_list(void)
 static void print_model_summary(const model_store_info_t &info)
 {
     if (info.loading) {
-        printf("model loading: %s\n", info.pending_name);
+        printf("model loading: %s (%s)\n", info.pending_name, info.loading_stage);
         return;
     }
     if (!info.loaded) {
@@ -1004,8 +1150,11 @@ static void print_model_summary(const model_store_info_t &info)
         return;
     }
     printf("model %s\n", info.name);
-    printf("  arch %s | channels %d (slim %.2f) | submodels %d | weights %lu\n", info.architecture, info.channels,
-           info.slim_value, info.submodel_count, static_cast<unsigned long>(info.weight_count));
+    printf("  engine %s | arch %s | channels %d (slim %.2f) | weights %lu\n", info.engine, info.architecture,
+           info.channels, info.slim_value, static_cast<unsigned long>(info.weight_count));
+    if (info.is_p4_pie) {
+        printf("  p4cache %d | rms_error %.6f\n", info.from_p4cache ? 1 : 0, info.rms_error);
+    }
     printf("  sample_rate %.0f Hz | loudness %s%.2f dB | norm_gain %.2f dB | load_ms %.1f\n",
            info.sample_rate_hz > 0.0 ? info.sample_rate_hz : 48000.0, info.has_loudness ? "" : "n/a ",
            info.loudness_db, info.output_gain_db, info.load_ms);
@@ -1058,13 +1207,15 @@ int model_store_load(const char *name)
     wait_seq = s_req_seq;
     if (strcmp(resolved, "none") != 0) {
         s_info.loading = true;
+        s_info.loading_pct = 0;
+        snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Queued %s...", resolved);
         s_info.has_error = false;
         snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", resolved);
     }
     xSemaphoreGive(s_state_lock);
 
     xTaskNotifyGive(s_worker_task);
-    wait_worker_seq(wait_seq, 30000);
+    wait_worker_seq(wait_seq, 45000);
 
     model_store_info_t info = {};
     model_store_get_info(&info);

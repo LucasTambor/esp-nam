@@ -57,8 +57,9 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Exit `idf.py monitor` with `Ctrl+]`.
 
-## ESP-NAM Touchscreen HMI (M4)
+## ESP-NAM Touchscreen HMI (M5)
 
+- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` result, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
 - **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
 - **Rotary Arc Knobs** (`0.5 dB` touch steps, double-tap to reset to default, persisted in NVS):
   - **`Input`** (`-20.0` to `+20.0` dB, default `0.0` dB): Pre-model input drive.
@@ -69,14 +70,14 @@ Exit `idf.py monitor` with `Ctrl+]`.
 - **NAM Model Selector Bar** (bottom row):
   - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active model (`nam/model` in NVS).
-  - **Right `A2 3ch LITE` / `A2 8ch FULL` Toggle Button**: Switches `SlimmableContainer` v0.7.0 models between 3-channel real-time mode (`slim 0.0`) and 8-channel baseline mode (`slim 1.0`).
+  - **Right `P4 PIE 8ch` / `A2 3ch LITE` Toggle Button**: Switches `SlimmableContainer` v0.7.0 models between real-time 8-channel `NAM-P4 PIE` mode (`slim 1.0`, default) and 3-channel float mode (`slim 0.0`).
 - **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard`.
 
 ## Serial Console (`nam>`)
 
 - `models`: Mount `/sdcard` and list sorted `.nam` and `.namb` files with `[1..N]` indices and file sizes.
-- `model` / `model <file.nam|index|none>`: Query active model metadata, load a `.nam`/`.namb` model live (enabling active chain and saving `nam/model` in NVS), or pass `none` to unload and return to bypass.
-- `slim` / `slim <lite|full|0.0..1.0>`: Query or switch `SlimmableContainer` submodel size (`lite` = `0.0` 3ch `A2FastModel<3>`, `full` = `1.0` 8ch `A2FastModel<8>`), persisted in NVS.
+- `model` / `model <file.nam|index|none>`: Query active model metadata (`engine`, `p4cache`, `rms_error`), load a `.nam`/`.namb` model live (auto-calibrating and writing `/sdcard/<file>.p4cache` on first 8-channel A2-Full load), or pass `none` to unload.
+- `slim` / `slim <lite|full|0.0..1.0>`: Query or switch `SlimmableContainer` submodel size (`full` = `1.0` 8ch `NAM-P4 PIE`, `lite` = `0.0` 3ch float), persisted in NVS.
 - `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB, persisted in NVS).
 - `outgain` / `outgain <dB>`: Query or set user output trim (`-20.0` to `20.0` dB added to loudness normalization, persisted in NVS).
 - `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release, persisted in NVS).

@@ -46,7 +46,8 @@ esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
         .channels = BOARD_AUDIO_CHANNELS,
         .dma_desc_num = BOARD_AUDIO_DMA_DESC,
         .dac_volume = 100,
-        .adc_gain_db = 24.0f,
+        /* Unity 0 dB input PGA avoids +24 dB loop gain and pickup clipping on LIN1. */
+        .adc_gain_db = 0.0f,
         .i2c_speed_hz = BOARD_AUDIO_I2C_SPEED_HZ,
         .low_drive_strength = true,
     };

@@ -13,6 +13,7 @@ idf_component_register(
     REQUIRES
         nam
         nam_amp
+        nam_p4
         namb
         es8388_audio
         audio_module

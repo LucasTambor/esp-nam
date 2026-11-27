@@ -12,6 +12,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nam_amp.h"
+#include "nam_p4.h"
 #include "namb.h"
 
 #include <atomic>
@@ -223,18 +224,57 @@ static void pack_mono(const float *samples, int16_t *pcm)
     }
 }
 
+/* Duplicate left input (LIN1) onto both L and R output slots so ES8388 DAC_INVR (ROUT1 180 deg)
+ * maintains I_L + I_R == 0 across the TRRS U6 sleeve switch even in dry bypass. */
+static void copy_left_to_dual_mono(const int16_t *in_pcm, int16_t *out_pcm)
+{
+    for (int i = 0; i < kFrames; i++) {
+        const int16_t s = in_pcm[i * 2];
+        out_pcm[i * 2] = s;
+        out_pcm[i * 2 + 1] = s;
+    }
+}
+
 enum SliceState : uint32_t {
     kSliceIdle = 0,
     kSliceReady = 1,
     kSliceClaimed = 2,
 };
 
-static nam::wavenet::a2_esp_s3::FrameJob *s_slice_job_ptr = nullptr;
+static nam_p4_slice_fn s_slice_fn = nullptr;
+static void *s_slice_ctx = nullptr;
 static std::atomic<uint32_t> s_slice_state{kSliceIdle};
 static std::atomic<uint32_t> s_core0_helping{0};
 
-IRAM_ATTR static void run_frame_job_slice(nam::wavenet::a2_esp_s3::FrameJob *job, int begin, int end)
+IRAM_ATTR static void p4_parallel_runner(nam_p4_slice_fn slice_fn, void *ctx)
 {
+    if (slice_fn == nullptr) {
+        return;
+    }
+    if (s_core0_helping.load(std::memory_order_acquire) == 0) {
+        slice_fn(ctx, 0, 64);
+        return;
+    }
+
+    /* Offer [32..64) to Core 0 BEFORE running [0..32) on Core 1 so both cores execute concurrently. */
+    s_slice_fn = slice_fn;
+    s_slice_ctx = ctx;
+    s_slice_state.store(kSliceReady, std::memory_order_release);
+
+    slice_fn(ctx, 0, 32);
+
+    uint32_t expected = kSliceReady;
+    if (s_slice_state.compare_exchange_strong(expected, kSliceIdle, std::memory_order_acq_rel)) {
+        slice_fn(ctx, 32, 64);
+        return;
+    }
+    while (s_slice_state.load(std::memory_order_acquire) != kSliceIdle) {
+    }
+}
+
+IRAM_ATTR static void a2_s3_slice_adapter(void *ctx, int begin, int end)
+{
+    auto *job = static_cast<nam::wavenet::a2_esp_s3::FrameJob *>(ctx);
     if (job->layer >= 0) {
         job->model->run_layer_frames(job->layer, job->cond, begin, end);
     } else {
@@ -248,24 +288,11 @@ IRAM_ATTR static void parallel_dispatch(int begin, int end, void *ctx)
     if (job == nullptr || job->model == nullptr) {
         return;
     }
-    if (s_core0_helping.load(std::memory_order_acquire) == 0 || (end - begin) != 64) {
-        run_frame_job_slice(job, begin, end);
+    if ((end - begin) != 64) {
+        a2_s3_slice_adapter(ctx, begin, end);
         return;
     }
-
-    /* Publish [32..64) to Core 0 BEFORE running [0..32) on Core 1 so both cores execute concurrently. */
-    s_slice_job_ptr = job;
-    s_slice_state.store(kSliceReady, std::memory_order_release);
-
-    run_frame_job_slice(job, 0, 32);
-
-    uint32_t expected = kSliceReady;
-    if (s_slice_state.compare_exchange_strong(expected, kSliceIdle, std::memory_order_acq_rel)) {
-        run_frame_job_slice(job, 32, 64);
-        return;
-    }
-    while (s_slice_state.load(std::memory_order_acquire) != kSliceIdle) {
-    }
+    p4_parallel_runner(a2_s3_slice_adapter, ctx);
 }
 
 IRAM_ATTR static bool wait_stage_b_and_help(uint32_t budget_cycles)
@@ -276,8 +303,9 @@ IRAM_ATTR static bool wait_stage_b_and_help(uint32_t budget_cycles)
     while (true) {
         uint32_t expected = kSliceReady;
         if (s_slice_state.compare_exchange_weak(expected, kSliceClaimed, std::memory_order_acq_rel)) {
-            nam::wavenet::a2_esp_s3::FrameJob *job = s_slice_job_ptr;
-            run_frame_job_slice(job, 32, 64);
+            nam_p4_slice_fn fn = s_slice_fn;
+            void *ctx = s_slice_ctx;
+            fn(ctx, 32, 64);
             s_slice_state.store(kSliceIdle, std::memory_order_release);
         }
         if (s_stage_b_done.load(std::memory_order_acquire) != 0) {
@@ -475,7 +503,7 @@ static void audio_task(void *arg)
                         }
                         pack_mono(s_stage_in, output);
                     } else {
-                        memcpy(output, input, sizeof(output));
+                        copy_left_to_dual_mono(input, output);
                     }
                     s_missed.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -489,7 +517,7 @@ static void audio_task(void *arg)
                     }
                     pack_mono(s_stage_in, output);
                 } else {
-                    memcpy(output, input, sizeof(output));
+                    copy_left_to_dual_mono(input, output);
                 }
                 s_missed.fetch_add(1, std::memory_order_relaxed);
             }
@@ -518,7 +546,7 @@ static void audio_task(void *arg)
             }
         } else {
             s_gate_is_open.store(1, std::memory_order_relaxed);
-            memcpy(output, input, sizeof(output));
+            copy_left_to_dual_mono(input, output);
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
@@ -568,6 +596,7 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
     audio_task_set_bypass(1);
     audio_task_set_gate(1, -60.0f, 120.0f);
     nam::namb_set_parallel_fn(parallel_dispatch);
+    nam_p4_set_parallel_runner(p4_parallel_runner);
     silence_idle_watchdog();
 
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

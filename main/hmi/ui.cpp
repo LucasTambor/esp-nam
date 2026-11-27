@@ -62,6 +62,10 @@ static lv_obj_t *s_modal_count_label = nullptr;
 static char s_modal_files[MODEL_STORE_MAX_FILES][MODEL_STORE_NAME_MAX + 1];
 static int s_modal_file_count = 0;
 
+/* Settings / Telemetry Modal widgets */
+static lv_obj_t *s_settings_backdrop = nullptr;
+static lv_obj_t *s_settings_body_label = nullptr;
+
 static bool s_syncing_controls = false;
 static int s_last_bypass = -1;
 static int s_last_gate_en = -1;
@@ -582,9 +586,10 @@ static void update_nam_bar_state(const audio_task_stats &stats)
     uint32_t text_hex = 0x8A94A6;
 
     if (info.loading) {
-        snprintf(name_buf, sizeof(name_buf), "Loading %s", info.pending_name);
-        snprintf(detail_buf, sizeof(detail_buf), "Parsing & prewarming %s on background worker...", info.pending_name);
-        snprintf(arch_buf, sizeof(arch_buf), "LOADING");
+        const char *stg = info.loading_stage[0] != '\0' ? info.loading_stage : "Loading model...";
+        snprintf(name_buf, sizeof(name_buf), "%s", stg);
+        snprintf(detail_buf, sizeof(detail_buf), "%s  (%s)", stg, info.pending_name);
+        snprintf(arch_buf, sizeof(arch_buf), "LOAD %d%%", info.loading_pct);
         snprintf(loud_buf, sizeof(loud_buf), "WAIT");
         border_hex = 0x5CC8FF;
         text_hex = 0x8CCBFF;
@@ -592,22 +597,41 @@ static void update_nam_bar_state(const audio_task_stats &stats)
         snprintf(name_buf, sizeof(name_buf), "%s", info.name);
         const char *rt_state = "BYPASS";
         if (stats.bypass == 0) {
-            rt_state = (stats.output_nam != 0) ? "LIVE NAM" : "OVER BUDGET (DRY)";
+            if (stats.output_nam != 0) {
+                rt_state = info.is_p4_pie ? "LIVE P4 PIE" : "LIVE FLOAT";
+            } else {
+                rt_state = "OVER BUDGET (DRY)";
+            }
         }
-        snprintf(detail_buf, sizeof(detail_buf),
-                 "%s  |  %s %dch  |  %.2f ms / 1.33 ms  |  Norm %+.1f dB  |  Total Out %+.1f dB", rt_state,
-                 info.architecture, info.channels, proc_ms, info.output_gain_db, stats.output_gain_db);
+        if (info.is_p4_pie) {
+            snprintf(detail_buf, sizeof(detail_buf),
+                     "%s  |  8ch %s  |  %.2f ms / 1.33 ms  |  RMS %.5f  |  Out %+.1f dB", rt_state,
+                     info.from_p4cache ? "(.p4cache)" : "(calibrated)", proc_ms, info.rms_error, stats.output_gain_db);
+        } else {
+            snprintf(detail_buf, sizeof(detail_buf),
+                     "%s  |  %s %dch  |  %.2f ms / 1.33 ms  |  Norm %+.1f dB  |  Total Out %+.1f dB", rt_state,
+                     info.architecture, info.channels, proc_ms, info.output_gain_db, stats.output_gain_db);
+        }
         if (info.is_slimmable) {
-            snprintf(arch_buf, sizeof(arch_buf), "A2 %dch %s", info.channels, info.slim_value < 0.5f ? "LITE" : "FULL");
-            snprintf(loud_buf, sizeof(loud_buf), "TAP SIZE");
+            if (info.is_p4_pie) {
+                snprintf(arch_buf, sizeof(arch_buf), "P4 PIE 8ch");
+                snprintf(loud_buf, sizeof(loud_buf), "TAP LITE");
+            } else {
+                snprintf(arch_buf, sizeof(arch_buf), "A2 %dch LITE", info.channels);
+                snprintf(loud_buf, sizeof(loud_buf), "TAP FULL");
+            }
             meta_border_hex = 0x2EA8FF;
         } else {
-            if (info.channels > 0) {
+            if (info.is_p4_pie) {
+                snprintf(arch_buf, sizeof(arch_buf), "P4 PIE 8ch");
+                snprintf(loud_buf, sizeof(loud_buf), "RMS %.4f", info.rms_error);
+            } else if (info.channels > 0) {
                 snprintf(arch_buf, sizeof(arch_buf), "%.9s %d", info.architecture, info.channels);
+                snprintf(loud_buf, sizeof(loud_buf), "%.1f dB", info.loudness_db);
             } else {
                 snprintf(arch_buf, sizeof(arch_buf), "%.13s", info.architecture);
+                snprintf(loud_buf, sizeof(loud_buf), "%.1f dB", info.loudness_db);
             }
-            snprintf(loud_buf, sizeof(loud_buf), "%.1f dB", info.loudness_db);
         }
         border_hex = (stats.bypass == 0 && stats.output_nam == 0 && stats.nam_blocks > 0) ? 0xE6A23C : 0x2EA8FF;
         text_hex = 0xF2F6FA;
@@ -654,6 +678,99 @@ static void update_nam_bar_state(const audio_task_stats &stats)
     }
 }
 
+static void update_settings_modal_text(const audio_task_stats &stats)
+{
+    if (s_settings_backdrop == nullptr || s_settings_body_label == nullptr || lv_obj_is_hidden(s_settings_backdrop)) {
+        return;
+    }
+
+    model_store_info_t info = {};
+    model_store_get_info(&info);
+
+    const uint32_t cpu_hz = static_cast<uint32_t>(esp_clk_cpu_freq());
+    const double proc_ms =
+        (stats.cycles_mean == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
+    const double max_ms =
+        (stats.cycles_max == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_max) * 1000.0) / cpu_hz;
+    const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
+    const double total_lat_ms = BOARD_AUDIO_DMA_DESC * block_ms + 0.60;
+
+    char cal_line[128];
+    if (info.loading) {
+        snprintf(cal_line, sizeof(cal_line), "Status: %s", info.loading_stage);
+    } else if (info.loaded && info.is_p4_pie) {
+        snprintf(cal_line, sizeof(cal_line), "Calibration: %s   |   RMS Error vs Float: %.6f (< 0.001000)",
+                 info.from_p4cache ? ".p4cache HIT" : "Freshly Calibrated", info.rms_error);
+    } else if (info.loaded) {
+        snprintf(cal_line, sizeof(cal_line), "Precision: IEEE 754 Float32   |   Slim Mode: %.2f (%d ch)",
+                 info.slim_value, info.channels);
+    } else {
+        snprintf(cal_line, sizeof(cal_line), "Status: Idle (no model loaded)");
+    }
+
+    char body[768];
+    snprintf(body, sizeof(body),
+             "Active Engine:      %s   |   PIE Self-Test: %s (max diff %d LSB)\n"
+             "Active Model:       %s\n"
+             "%s\n\n"
+             "Block Processing:   %.3f ms mean  (%.3f ms peak)  /  1.333 ms budget\n"
+             "Silicon Cycles:     %lu mean  |  %lu max  |  %lu budget  @  %lu MHz\n"
+             "Total Latency:      %.2f ms  (2.67 ms I2S DMA  +  0.60 ms ES8388)\n\n"
+             "Core Load:          CPU0  %d%%   |   CPU1  %d%%\n"
+             "Block Counters:     Played %lu   |   Missed %lu   |   I2S IO Errors %lu\n"
+             "Free Memory:        Internal SRAM %.1f KB   |   Hex PSRAM %.1f MB",
+             info.engine, info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff,
+             info.loading ? info.pending_name : info.name, cal_line, proc_ms, max_ms,
+             static_cast<unsigned long>(stats.cycles_mean), static_cast<unsigned long>(stats.cycles_max),
+             static_cast<unsigned long>(stats.budget_cycles), static_cast<unsigned long>(cpu_hz / 1000000u),
+             total_lat_ms, stats.cpu0_busy_pct, stats.cpu1_busy_pct, static_cast<unsigned long>(stats.nam_played),
+             static_cast<unsigned long>(stats.missed), static_cast<unsigned long>(stats.io_errors),
+             static_cast<double>(info.heap_internal_free) / 1024.0,
+             static_cast<double>(info.heap_spiram_free) / (1024.0 * 1024.0));
+    lv_label_set_text(s_settings_body_label, body);
+}
+
+static void on_settings_open_clicked(lv_event_t *e)
+{
+    (void)e;
+    if (s_settings_backdrop == nullptr) {
+        return;
+    }
+    lv_obj_set_hidden(s_settings_backdrop, false);
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    update_settings_modal_text(st);
+}
+
+static void close_settings_modal(void)
+{
+    if (s_settings_backdrop != nullptr) {
+        lv_obj_set_hidden(s_settings_backdrop, true);
+    }
+}
+
+static void on_settings_close_clicked(lv_event_t *e)
+{
+    (void)e;
+    close_settings_modal();
+}
+
+static void on_settings_backdrop_clicked(lv_event_t *e)
+{
+    if (lv_event_get_target_obj(e) == s_settings_backdrop) {
+        close_settings_modal();
+    }
+}
+
+static void on_settings_reset_clicked(lv_event_t *e)
+{
+    (void)e;
+    audio_task_reset_perf_stats();
+    audio_task_stats st = {};
+    audio_task_copy_stats(&st);
+    update_settings_modal_text(st);
+}
+
 static void ui_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -693,6 +810,7 @@ static void ui_timer_cb(lv_timer_t *timer)
     s_tick_div++;
     if ((s_tick_div % 5u) == 1u) {
         update_nam_bar_state(stats);
+        update_settings_modal_text(stats);
 
         sdcard_status_t sd = {};
         sdcard_get_cached_status(&sd);
@@ -890,6 +1008,83 @@ static void build_nam_browser_modal(lv_obj_t *scr)
     lv_obj_set_flex_flow(s_modal_list, LV_FLEX_FLOW_COLUMN);
 }
 
+static void build_settings_modal(lv_obj_t *scr)
+{
+    s_settings_backdrop = lv_obj_create(scr);
+    lv_obj_set_pos(s_settings_backdrop, 0, 0);
+    lv_obj_set_size(s_settings_backdrop, 1024, 600);
+    lv_obj_set_scrollable(s_settings_backdrop, false);
+    lv_obj_set_style_bg_color(s_settings_backdrop, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_settings_backdrop, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_settings_backdrop, 0, 0);
+    lv_obj_set_style_radius(s_settings_backdrop, 0, 0);
+    lv_obj_set_hidden(s_settings_backdrop, true);
+    lv_obj_add_event_cb(s_settings_backdrop, on_settings_backdrop_clicked, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *card = lv_obj_create(s_settings_backdrop);
+    lv_obj_set_size(card, 740, 440);
+    lv_obj_center(card);
+    lv_obj_set_scrollable(card, false);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x161A22), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x2EA8FF), 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    lv_obj_set_style_pad_all(card, 20, 0);
+
+    lv_obj_t *top = lv_obj_create(card);
+    lv_obj_set_pos(top, 0, 0);
+    lv_obj_set_size(top, 696, 46);
+    lv_obj_set_scrollable(top, false);
+    lv_obj_set_style_bg_opa(top, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(top, 0, 0);
+    lv_obj_set_style_pad_all(top, 0, 0);
+
+    lv_obj_t *hdr = lv_label_create(top);
+    lv_label_set_text(hdr, LV_SYMBOL_SETTINGS "  ESP-NAM Engine & Telemetry");
+    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(hdr, lv_color_hex(0xF2F6FA), 0);
+    lv_obj_align(hdr, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *rst_btn = lv_button_create(top);
+    lv_obj_set_size(rst_btn, 126, 40);
+    lv_obj_align(rst_btn, LV_ALIGN_RIGHT_MID, -52, 0);
+    lv_obj_set_style_bg_color(rst_btn, lv_color_hex(0x1B2432), 0);
+    lv_obj_set_style_border_color(rst_btn, lv_color_hex(0x2EA8FF), 0);
+    lv_obj_set_style_border_width(rst_btn, 1, 0);
+    lv_obj_set_style_radius(rst_btn, 10, 0);
+    lv_obj_set_style_shadow_width(rst_btn, 0, 0);
+    lv_obj_add_event_cb(rst_btn, on_settings_reset_clicked, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *rst_lbl = lv_label_create(rst_btn);
+    lv_label_set_text(rst_lbl, LV_SYMBOL_REFRESH " Reset Stats");
+    lv_obj_set_style_text_font(rst_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(rst_lbl, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_center(rst_lbl);
+
+    lv_obj_t *close_btn = create_bar_icon_btn(top, 42, 40, LV_SYMBOL_CLOSE, on_settings_close_clicked);
+    lv_obj_align(close_btn, LV_ALIGN_RIGHT_MID, 0, 0);
+
+    lv_obj_t *panel = lv_obj_create(card);
+    lv_obj_set_pos(panel, 0, 56);
+    lv_obj_set_size(panel, 696, 338);
+    lv_obj_set_scrollable(panel, false);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x0D1016), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(0x232A38), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_radius(panel, 12, 0);
+    lv_obj_set_style_pad_all(panel, 18, 0);
+
+    s_settings_body_label = lv_label_create(panel);
+    lv_label_set_text(s_settings_body_label, "Initializing telemetry...");
+    lv_obj_set_width(s_settings_body_label, 656);
+    lv_obj_set_style_text_font(s_settings_body_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_settings_body_label, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_set_style_text_line_space(s_settings_body_label, 8, 0);
+    lv_obj_align(s_settings_body_label, LV_ALIGN_TOP_LEFT, 0, 0);
+}
+
 void ui_init(lv_display_t *disp)
 {
     if (disp == nullptr) {
@@ -955,8 +1150,8 @@ void ui_init(lv_display_t *disp)
     lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
 
     lv_obj_t *rate_pill = lv_obj_create(header);
-    lv_obj_set_size(rate_pill, 196, 40);
-    lv_obj_align(rate_pill, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_size(rate_pill, 152, 40);
+    lv_obj_align(rate_pill, LV_ALIGN_RIGHT_MID, -52, 0);
     lv_obj_set_scrollable(rate_pill, false);
     lv_obj_set_style_bg_color(rate_pill, lv_color_hex(0x101318), 0);
     lv_obj_set_style_bg_opa(rate_pill, LV_OPA_COVER, 0);
@@ -965,10 +1160,13 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_radius(rate_pill, 10, 0);
 
     lv_obj_t *rate_lbl = lv_label_create(rate_pill);
-    lv_label_set_text(rate_lbl, "48 kHz  |  3.27 ms");
+    lv_label_set_text(rate_lbl, "48k | 3.27 ms");
     lv_obj_set_style_text_font(rate_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(rate_lbl, lv_color_hex(0x8A94A6), 0);
     lv_obj_center(rate_lbl);
+
+    lv_obj_t *gear_btn = create_bar_icon_btn(header, 44, 40, LV_SYMBOL_SETTINGS, on_settings_open_clicked);
+    lv_obj_align(gear_btn, LV_ALIGN_RIGHT_MID, 0, 0);
 
     /* Main control well: Input, Threshold, Output knobs + Noise Gate switch + Bypass */
     lv_obj_t *well = lv_obj_create(rack);
@@ -1058,6 +1256,7 @@ void ui_init(lv_display_t *disp)
 
     build_nam_selector_bar(rack);
     build_nam_browser_modal(scr);
+    build_settings_modal(scr);
 
     apply_bypass_visual(init_st.bypass);
     update_nam_bar_state(init_st);

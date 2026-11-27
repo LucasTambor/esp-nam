@@ -15,10 +15,24 @@ static const char *TAG = "es8388_audio";
 #define ES8388_I2C_MAX_RETRIES 4
 #define ES8388_I2C_RETRY_US    1500
 
-/* ES8388 datasheet Section 6.3.16 - 6.3.20 (output mixer routing). */
+/* ES8388 datasheet registers for sleeve-return cancellation, output headroom, and mixer routing. */
+#define ES8388_REG_DACPOWER     0x04
+#define ES8388_REG_ADCCONTROL10 0x12
+#define ES8388_REG_DACCONTROL6  0x1C
 #define ES8388_REG_DACCONTROL16 0x26
 #define ES8388_REG_DACCONTROL17 0x27
 #define ES8388_REG_DACCONTROL20 0x2A
+#define ES8388_REG_DACCONTROL24 0x2E
+#define ES8388_REG_DACCONTROL25 0x2F
+#define ES8388_REG_DACCONTROL26 0x30
+#define ES8388_REG_DACCONTROL27 0x31
+
+/* ClickFree (bit 3) + DAC_INVR (bit 4): invert ROUT1 180 deg so I_L + I_R == 0 cancels TRRS U6 sleeve return. */
+#define ES8388_DAC6_INVR_CLICKFREE 0x18
+/* LOUT1/ROUT1 enabled, unused LOUT2/ROUT2 powered off. */
+#define ES8388_DACPOWER_LOUT1_ROUT1 0x30
+/* -9 dB matched analog headphone output headroom under 3.1 V HPVDD. */
+#define ES8388_OUTVOL_NEG_9DB       0x18
 
 /* LMIXSEL[5:3] = 011 (left post-PGA), RMIXSEL[2:0] = 011 (right post-PGA). */
 #define ES8388_MIXSEL_POST_PGA  0x1B
@@ -269,8 +283,25 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
     s_ctrl_if = ctrl_if;
     s_hw_bypass = false;
 
+    /* Suppress TRRS U6 (~6.5 ohm) sleeve-return positive feedback into LIN1:
+     * 1. Disable ALC (0x12 = 0x00).
+     * 2. Invert ROUT1 180 deg + ClickFree (0x1C = 0x18) so dual-mono I_L + I_R == 0.
+     * 3. Match LOUT1/ROUT1 at -9 dB (0x2E/0x2F = 0x18) for linear headroom under 3.1 V HPVDD.
+     * 4. Mute and power down unused LOUT2/ROUT2 (0x30/0x31 = 0x00, 0x04 = 0x30). */
+    if (write_codec_reg(ES8388_REG_ADCCONTROL10, 0x00) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACCONTROL6, ES8388_DAC6_INVR_CLICKFREE) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACCONTROL24, ES8388_OUTVOL_NEG_9DB) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACCONTROL25, ES8388_OUTVOL_NEG_9DB) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACCONTROL26, 0x00) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACCONTROL27, 0x00) != ESP_OK ||
+        write_codec_reg(ES8388_REG_DACPOWER, ES8388_DACPOWER_LOUT1_ROUT1) != ESP_OK) {
+        return ESP_FAIL;
+    }
+
     const int dma_ms = (cfg->dma_desc_num * cfg->block_frames * 1000) / (int)cfg->sample_rate_hz;
-    ESP_LOGI(TAG, "ES8388 open. 16-bit stereo. MCLK 256 fs. DAC vol %d. PGA %.1f dB. DMA %d ms per direction.",
+    ESP_LOGI(TAG,
+             "ES8388 open. 16-bit stereo. MCLK 256 fs. DAC vol %d. LOUT1/ROUT1 -9 dB (ROUT1 180 deg). PGA %.1f dB. DMA "
+             "%d ms.",
              cfg->dac_volume, cfg->adc_gain_db, dma_ms);
     *out = dev;
     return ESP_OK;

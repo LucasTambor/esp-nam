@@ -34,11 +34,13 @@ extern "C" void app_main(void)
 
     ESP_ERROR_CHECK(board_audio_init_i2c());
     ESP_ERROR_CHECK(audio_module_init(bsp_i2c_get_handle()));
-    ESP_ERROR_CHECK(audio_module_set_mic_enabled(true));
+    /* Disable LIN_MIC_PU_EN (0x00 = 0): disconnects Q1/Q2 3.3 kOhm AUDIO_VDD electret bias pull-up
+     * while leaving TRS J1 AC-coupled via R9/C14 to ES8388 LIN1, preventing rail feedback & pickup loading. */
+    ESP_ERROR_CHECK(audio_module_set_mic_enabled(false));
     ESP_ERROR_CHECK(audio_module_set_headset_mic_enabled(false));
     /* Stereo TRS plug in the TRRS jack. National mode grounds the ring the sleeve meets. */
     ESP_ERROR_CHECK(audio_module_set_hp_omtp(true));
-    ESP_LOGI(TAG, "TRS input mic open. Headset mic closed. Output jack grounded for a TRS plug.");
+    ESP_LOGI(TAG, "TRS AC-coupled input active (electret bias off). Headset mic closed. TRS sleeve grounded.");
 
     bool inserted = false;
     const esp_err_t hp = audio_module_headphone_inserted(&inserted);

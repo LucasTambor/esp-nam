@@ -8,7 +8,7 @@
 
 static const char *TAG = "display_init";
 
-#define DISPLAY_DRAW_BUF_HEIGHT 20
+#define DISPLAY_DRAW_BUF_HEIGHT 10
 /* Keep LVGL rendering well below audio_task (19) and nam_stage_b (22). */
 #define DISPLAY_LVGL_TASK_PRIO  5
 #define DISPLAY_LVGL_TASK_CORE  1
@@ -45,6 +45,8 @@ lv_display_t *display_init(void)
 
     esp_lv_adapter_display_config_t disp_cfg = ESP_LV_ADAPTER_DISPLAY_MIPI_DEFAULT_CONFIG(
         handles.panel, handles.io, BSP_LCD_H_RES, BSP_LCD_V_RES, ESP_LV_ADAPTER_ROTATE_0);
+    /* DOUBLE_PARTIAL at 10 rows uses 40 KiB L2MEM instead of 120 KiB, preserving L2MEM for NAM-P4 PIE + SDMMC DMA. */
+    disp_cfg.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL;
     disp_cfg.profile.buffer_height = DISPLAY_DRAW_BUF_HEIGHT;
 
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
