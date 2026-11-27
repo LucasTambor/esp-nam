@@ -2,7 +2,6 @@
 
 #include "audio_task.h"
 #include "board_audio.h"
-#include "bsp/esp-bsp.h"
 #include "cab_ir.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -142,7 +141,7 @@ int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files)
         return -1;
     }
 
-    DIR *dir = opendir(BSP_SD_MOUNT_POINT);
+    DIR *dir = opendir(SDCARD_MOUNT_POINT);
     if (dir == nullptr) {
         ir_store_mark_sd_absent();
         return -1;
@@ -158,7 +157,7 @@ int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files)
             continue;
         }
         if (entry->d_type == DT_UNKNOWN) {
-            const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
+            const std::string full = std::string(SDCARD_MOUNT_POINT) + "/" + entry->d_name;
             struct stat st = {};
             if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                 continue;
@@ -294,7 +293,7 @@ static void perform_load_ir(const char *name, bool clear_nvs_on_missing)
     }
 
     char path[256];
-    std::snprintf(path, sizeof(path), "%s/%s", BSP_SD_MOUNT_POINT, name);
+    std::snprintf(path, sizeof(path), "%s/%s", SDCARD_MOUNT_POINT, name);
     struct stat st = {};
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         apply_cleared_ir(clear_nvs_on_missing, true, "WAV file not found on SD");
@@ -473,9 +472,9 @@ void ir_store_init(void)
     xSemaphoreGive(s_lock);
 
     if (ok) {
-        ESP_LOGI(TAG, "cab_ir 1024-tap FIR self-test PASS (max_abs_err %.7f)", max_err);
+        ESP_LOGI(TAG, "cab_ir %d-tap FIR self-test PASS (max_abs_err %.7f)", CAB_IR_MAX_TAPS, max_err);
     } else {
-        ESP_LOGE(TAG, "cab_ir 1024-tap FIR self-test FAIL (max_abs_err %.7f)", max_err);
+        ESP_LOGE(TAG, "cab_ir %d-tap FIR self-test FAIL (max_abs_err %.7f)", CAB_IR_MAX_TAPS, max_err);
     }
 
     if (s_worker_task == nullptr) {
@@ -585,7 +584,7 @@ int ir_store_list(void)
     ir_store_info_t cur = {};
     ir_store_get_info(&cur);
     for (int i = 0; i < count; ++i) {
-        const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + files[i];
+        const std::string full = std::string(SDCARD_MOUNT_POINT) + "/" + files[i];
         struct stat st = {};
         const unsigned long kb =
             (stat(full.c_str(), &st) == 0) ? static_cast<unsigned long>((st.st_size + 512) / 1024) : 0ul;

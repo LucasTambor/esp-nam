@@ -1,26 +1,17 @@
 #include "board_audio.h"
 
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
+#include "hal/i2c_ll.h"
+
+#ifdef CONFIG_ESP_NAM_CODEC
 #include "es8388_audio.h"
 #include "es8388_codec.h"
-#include "hal/i2c_ll.h"
+#endif
 
 /* Maximum 3-bit hardware glitch filter (7 * 25 ns = 175 ns at 40 MHz XTAL).
  * bsp_i2c_init() leaves glitch_ignore_cnt = 0, allowing 12.288 MHz MCLK crosstalk spikes through. */
 #define BOARD_I2C_GLITCH_FILTER_CNT 7
-#define BOARD_AUDIO_I2C_SPEED_HZ    50000U
-
-/* External M5Stack Module Audio (M144, Switch S1 = Config B) wired to J1 header.
- * Uses I2S_NUM_0; onboard ES8311 (I2S_NUM_1, GPIO9..13) and PA (GPIO53) stay idle. */
-static const i2s_std_gpio_config_t s_pins = {
-    .mclk = GPIO_NUM_23, /* J1 Pin 7  -> M144 M-Bus Pin 22 (I2S_MCLK) */
-    .bclk = GPIO_NUM_21, /* J1 Pin 11 -> M144 M-Bus Pin 24 (I2S_SCLK) */
-    .ws = GPIO_NUM_22,   /* J1 Pin 12 -> M144 M-Bus Pin 21 (I2S_LRCK) */
-    .dout = GPIO_NUM_32, /* J1 Pin 26 -> M144 M-Bus Pin 23 (I2S_OUT / DSDIN) */
-    .din = GPIO_NUM_33,  /* J1 Pin 29 -> M144 M-Bus Pin 26 (I2S_IN / ASDOUT) */
-};
-
-static bool s_i2s_available = false;
 
 esp_err_t board_audio_init_i2c(void)
 {
@@ -36,6 +27,27 @@ esp_err_t board_audio_init_i2c(void)
     i2c_ll_update(hw);
     return ESP_OK;
 }
+
+i2c_master_bus_handle_t board_audio_get_i2c_bus(void)
+{
+    return bsp_i2c_get_handle();
+}
+
+#ifdef CONFIG_ESP_NAM_CODEC
+
+#define BOARD_AUDIO_I2C_SPEED_HZ 50000U
+
+/* External M5Stack Module Audio (M144, Switch S1 = Config B) wired to J1 header.
+ * Uses I2S_NUM_0; onboard ES8311 (I2S_NUM_1, GPIO9..13) and PA (GPIO53) stay idle. */
+static const i2s_std_gpio_config_t s_pins = {
+    .mclk = GPIO_NUM_23, /* J1 Pin 7  -> M144 M-Bus Pin 22 (I2S_MCLK) */
+    .bclk = GPIO_NUM_21, /* J1 Pin 11 -> M144 M-Bus Pin 24 (I2S_SCLK) */
+    .ws = GPIO_NUM_22,   /* J1 Pin 12 -> M144 M-Bus Pin 21 (I2S_LRCK) */
+    .dout = GPIO_NUM_32, /* J1 Pin 26 -> M144 M-Bus Pin 23 (I2S_OUT / DSDIN) */
+    .din = GPIO_NUM_33,  /* J1 Pin 29 -> M144 M-Bus Pin 26 (I2S_IN / ASDOUT) */
+};
+
+static bool s_i2s_available = false;
 
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
 {
@@ -86,3 +98,5 @@ bool board_audio_get_hw_bypass(void)
 {
     return s_i2s_available && es8388_audio_get_hw_bypass();
 }
+
+#endif /* CONFIG_ESP_NAM_CODEC */

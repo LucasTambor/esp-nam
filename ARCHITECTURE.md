@@ -264,6 +264,24 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
 | `CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE` & `HUBS_SUPPORTED` | `1024`, `y` | Enumerates composite USB audio/MIDI/HID descriptors and external/internal USB 2.0 hubs |
 | `CONFIG_UAC_FREQ_NUM_MAX` & `NUM_PACKETS_PER_URB` | `10`, `2` | Retains up to 10 discrete UAC alt sample rates (`48 kHz`) and runs `2 ms` low-latency ISOC URBs |
 
+### Compile-Time Feature & DSP Capability Kconfigs (`main/Kconfig.projbuild`)
+
+Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be enabled, disabled, or capped at compile time to scale across custom boards and future ESP32 SoCs while keeping full `ESP32-P4` functionality enabled by default:
+
+| Kconfig Symbol | Default | Depends On | Resource / Architectural Impact When Disabled |
+| --- | --- | --- | --- |
+| `CONFIG_ESP_NAM_UI` | `y` | `IDF_TARGET_ESP32P4` | Omits `main/hmi/*`, freeing `~3.6 MB` PSRAM DPI buffers, `28 KiB` `L2MEM` strip, and `esp_lv_adapter` + `gt911_poll` tasks |
+| `CONFIG_ESP_NAM_CONSOLE` | `y` | — | Omits `main/console.cpp` and the `8 KiB` internal SRAM `console_repl` task |
+| `CONFIG_ESP_NAM_CODEC` | `y` | `IDF_TARGET_ESP32P4` | Omits `es8388_audio` / `I2S0` transport and `hw_bypass`; locks routing to `USB` (or `48 kHz` `esp_timer` pacer) |
+| `CONFIG_ESP_NAM_M144_CTRL` | `y` | `ESP_NAM_CODEC` | Omits `audio_module` (`STM32G030` `0x33` electret bias & jack controller) for standalone `ES8388` boards |
+| `CONFIG_ESP_NAM_USB_AUDIO` | `y` | `SOC_USB_OTG_SUPPORTED` | Omits `uac_audio` & `main/usb_audio.c`, freeing 5 USB tasks, `26 KiB` stacks, and `8 KiB` `L2MEM` SPSC rings |
+| `CONFIG_ESP_NAM_SDCARD` | `y` | `IDF_TARGET_ESP32P4` | Omits `main/sdcard.c` (`sd_worker` and `SDMMC` Slot 0 mount) |
+| `CONFIG_ESP_NAM_P4_PIE` | `y` | `IDF_TARGET_ESP32P4` | Omits `nam_p4` (`Xesppie` `p4_a2_kernels.S`); 8-channel `A2-Full` models fall back to `NAM Core` `float32` |
+| `CONFIG_ESP_NAM_NOISE_GATE` | `y` | — | Bypasses Core 0 input envelope noise gate; disables `Threshold` / `Noise Gate` controls |
+| `CONFIG_ESP_NAM_CAB_IR` | `y` | — | Omits `cab_ir` & `main/ir_store.cpp`, freeing `~8.5 KiB` `L2MEM` FIR buffers and the `16 KiB` `ir_worker` task |
+| `CONFIG_ESP_NAM_CAB_IR_MAX_TAPS` | `1024` | `ESP_NAM_CAB_IR` | Caps FIR length (`128..2048`, aligned to 8 taps) to scale CPU cycles and `L2MEM` footprint |
+| `CONFIG_ESP_NAM_TONE_EQ` | `y` | — | Omits `tone_eq` (`esp_ae_eq`); disables `Bass`/`Middle`/`Treble` knobs and `EQ` switch |
+
 ---
 
 ## Layering, Module Catalog & Registry Decisions

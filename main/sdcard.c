@@ -8,7 +8,9 @@
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#ifdef CONFIG_ESP_NAM_CAB_IR
 #include "ir_store.h"
+#endif
 #include "model_store.h"
 #include "sdmmc_cmd.h"
 
@@ -118,10 +120,14 @@ static void sdcard_worker_task(void *arg)
 
         if (mounted) {
             (void)model_store_scan_files(NULL, 0);
+#ifdef CONFIG_ESP_NAM_CAB_IR
             (void)ir_store_scan_files(NULL, 0);
+#endif
         } else {
             model_store_mark_sd_absent();
+#ifdef CONFIG_ESP_NAM_CAB_IR
             ir_store_mark_sd_absent();
+#endif
         }
 
         xSemaphoreTake(s_lock, portMAX_DELAY);

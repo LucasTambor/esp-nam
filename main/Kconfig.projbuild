@@ -1,0 +1,105 @@
+menu "ESP-NAM Configuration"
+
+    menu "Peripheral & Interface Features"
+
+        config ESP_NAM_UI
+            bool "Display & LVGL Touchscreen UI"
+            depends on IDF_TARGET_ESP32P4
+            default y
+            help
+                1024x600 MIPI-DSI LVGL v9 HMI (main/hmi/*) and GT911 async touch
+                poller. Disable for headless pedal or benchmark builds to free
+                ~3.6 MB PSRAM, 28 KiB HP L2MEM, and 2 FreeRTOS tasks.
+
+        config ESP_NAM_CONSOLE
+            bool "Interactive Serial Console (nam> REPL)"
+            default y
+            help
+                Interactive nam> REPL shell over stdio (USB Serial/JTAG or UART)
+                implemented in main/console.cpp. Disable in sealed builds to save
+                an 8 KiB internal SRAM task stack.
+
+        config ESP_NAM_CODEC
+            bool "I2S Audio Codec (ES8388)"
+            depends on IDF_TARGET_ESP32P4
+            default y
+            help
+                Full-duplex I2S0 ES8388 codec driver (es8388_audio) and analog
+                hardware bypass (hw_bypass). Disable for USB-only or internal-timer
+                benchmark configurations.
+
+        config ESP_NAM_M144_CTRL
+            bool "M5Stack Module Audio (M144) Auxiliary Controller (0x33)"
+            depends on ESP_NAM_CODEC
+            default y
+            help
+                M144 STM32G030 auxiliary MCU probe at I2C 0x33 to disconnect the
+                LIN1 electret bias pull-up, ground TRS sleeve return, and read
+                headphone insertion status. Disable on standalone ES8388 boards.
+
+        config ESP_NAM_USB_AUDIO
+            bool "USB Host Audio (UAC 1.0)"
+            depends on SOC_USB_OTG_SUPPORTED
+            default y
+            help
+                Class-compliant USB Audio Class 1.0 full-duplex host streaming
+                (uac_audio), 5 USB worker tasks, and 8 KiB L2MEM SPSC drift-locked
+                rings. Automatically unavailable on SoCs without USB OTG Host.
+
+        config ESP_NAM_SDCARD
+            bool "SD Card Storage (/sdcard)"
+            depends on IDF_TARGET_ESP32P4
+            default y
+            help
+                Background SDMMC Slot 0 mounting and directory cataloging at
+                /sdcard for .nam, .namb, .p4cache, and .wav files.
+
+    endmenu
+
+    menu "DSP Engine & Signal Chain"
+
+        config ESP_NAM_P4_PIE
+            bool "ESP32-P4 Xesppie 128-bit SIMD Engine (8ch A2-Full)"
+            depends on IDF_TARGET_ESP32P4
+            default y
+            help
+                Custom int16 Xesppie vector kernels (components/nam_p4) for
+                8-channel WaveNet A2-Full models. When disabled (or on non-ESP32-P4
+                SoCs), 8-channel models fall back automatically to NAM Core float32.
+
+        config ESP_NAM_NOISE_GATE
+            bool "Input Envelope Noise Gate"
+            default y
+            help
+                Core 0 input envelope noise gate (6 dB hysteresis, 30 ms hold,
+                exponential release slew) ahead of the NAM stage.
+
+        config ESP_NAM_CAB_IR
+            bool "Cabinet Impulse Response (.wav FIR Convolver)"
+            default y
+            help
+                .wav Cabinet IR loading/resampling (ir_store) and zero-latency
+                dual-core block FIR convolution (cab_ir). Disable to save ~8.5 KiB
+                L2MEM and the background ir_worker task.
+
+        config ESP_NAM_CAB_IR_MAX_TAPS
+            int "Maximum Cabinet IR FIR Taps"
+            depends on ESP_NAM_CAB_IR
+            range 128 2048
+            default 1024
+            help
+                Maximum FIR tap count per loaded Cabinet IR (48 taps = 1.0 ms at
+                48 kHz; 1024 taps = 21.33 ms). Aligned down internally to a multiple
+                of 8 for the 8x8 register-blocked FPU kernel. Lower to 256 or 512 on
+                CPU- or SRAM-constrained boards.
+
+        config ESP_NAM_TONE_EQ
+            bool "Post-NAM 3-Band Tone Stack EQ"
+            default y
+            help
+                Post-NAM 3-band biquad tone stack (100 Hz Low-Shelf, 800 Hz Peak,
+                3.2 kHz High-Shelf via esp_ae_eq).
+
+    endmenu
+
+endmenu

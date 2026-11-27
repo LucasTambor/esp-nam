@@ -1,6 +1,11 @@
+set(srcs "")
+if(CONFIG_ESP_NAM_CAB_IR)
+    list(APPEND srcs "cab_ir.cpp")
+endif()
+
 idf_component_register(
     SRCS
-        "cab_ir.cpp"
+        ${srcs}
     INCLUDE_DIRS
         "include"
     REQUIRES
@@ -10,8 +15,10 @@ idf_component_register(
         heap
 )
 
-target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_20)
-target_compile_options(${COMPONENT_LIB} PRIVATE
-    -O3
-    -funroll-loops
-)
+if(srcs)
+    target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_20)
+    target_compile_options(${COMPONENT_LIB} PRIVATE
+        -O3
+        -funroll-loops
+    )
+endif()

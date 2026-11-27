@@ -1,8 +1,12 @@
 #pragma once
 
-#include "cab_ir.h"
 #include "dsp.h"
 #include "esp_codec_dev.h"
+#include "sdkconfig.h"
+
+#ifdef CONFIG_ESP_NAM_CAB_IR
+#include "cab_ir.h"
+#endif
 
 #include <stdint.h>
 
@@ -72,5 +76,7 @@ bool audio_task_hold_nam(void);
 /* Publish a DSP model with its loudness normalization gain (dB). */
 void audio_task_release_nam(nam::DSP *dsp, float model_norm_db);
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 /* Atomically swap the active Cabinet IR while holding the audio engine. Returns previous pointer for freeing. */
 bool audio_task_swap_cab_ir(cab_ir_t *next_ir, cab_ir_t **prev_ir_out);
+#endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -10,7 +11,12 @@
 extern "C" {
 #endif
 
-#define CAB_IR_MAX_TAPS   1024
+#ifdef CONFIG_ESP_NAM_CAB_IR_MAX_TAPS
+#define CAB_IR_MAX_TAPS (CONFIG_ESP_NAM_CAB_IR_MAX_TAPS & ~7)
+#else
+#define CAB_IR_MAX_TAPS 1024
+#endif
+
 #define CAB_IR_MAX_FRAMES 64
 
 typedef struct cab_ir cab_ir_t;
@@ -34,11 +40,11 @@ typedef struct {
 /* Register optional dual-core slice runner (Core 1 [0..32) + Core 0 [32..64)). */
 void cab_ir_set_parallel_runner(cab_ir_runner_fn runner);
 
-/* Run boot-time mathematical self-test of 1024-tap block FIR against double reference. */
+/* Run boot-time mathematical self-test of CAB_IR_MAX_TAPS block FIR against double reference. */
 bool cab_ir_self_test(float *out_max_abs_err);
 
 /* Decode a .wav Cabinet IR via NAM/wav.cpp, resample to target_sample_rate_hz via esp_ae_rate_cvt
- * when needed, normalize guitar passband (120..3200 Hz) to 0 dB, and place up to 1024 taps in HP L2MEM. */
+ * when needed, normalize guitar passband (120..3200 Hz) to 0 dB, and place up to CAB_IR_MAX_TAPS taps in HP L2MEM. */
 esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, cab_ir_t **out_ir,
                           cab_ir_meta_t *out_meta, char *err_buf, size_t err_buf_len);
 

@@ -118,7 +118,7 @@ dependencies:
       require: private
       version: '>=4.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.5.11
   espressif/esp_h264:
@@ -565,11 +565,12 @@ direct_dependencies:
 - espressif/esp-dsp
 - espressif/esp32_p4_function_ev_board_noglib
 - espressif/esp_audio_effects
+- espressif/esp_codec_dev
 - espressif/esp_lvgl_adapter
 - espressif/usb
 - espressif/usb_host_uac
 - idf
 - lvgl/lvgl
-manifest_hash: 666473313b3cabd4698c9fca44bf4526c11bf120b68b4d4c581a16c8a21494c9
+manifest_hash: 9b85e27e8046e325b5e3337abc5dbae9ea2570fa8e81cbb00619b90eb8e8ad4d
 target: esp32p4
 version: 3.0.0

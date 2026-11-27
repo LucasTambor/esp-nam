@@ -6,8 +6,12 @@
 #include "ir_store.h"
 #include "model_store.h"
 #include "sdcard.h"
-#include "tone_eq.h"
+#include "sdkconfig.h"
 #include "usb_audio.h"
+
+#ifdef CONFIG_ESP_NAM_TONE_EQ
+#include "tone_eq.h"
+#endif
 
 #include "esp_console.h"
 #include "esp_err.h"
@@ -92,6 +96,7 @@ static int cmd_bypass(int argc, char **argv)
     return 0;
 }
 
+#ifdef CONFIG_ESP_NAM_CODEC
 static int cmd_hw_bypass(int argc, char **argv)
 {
     if (argc == 1) {
@@ -111,7 +116,9 @@ static int cmd_hw_bypass(int argc, char **argv)
     printf("hw_bypass %d\n", enable ? 1 : 0);
     return 0;
 }
+#endif /* CONFIG_ESP_NAM_CODEC */
 
+#ifdef CONFIG_ESP_NAM_NOISE_GATE
 static int cmd_gate(int argc, char **argv)
 {
     audio_task_stats stats = {};
@@ -161,6 +168,7 @@ static int cmd_gate(int argc, char **argv)
     printf("gate %.1f dB release %.0f ms\n", db, release);
     return 0;
 }
+#endif /* CONFIG_ESP_NAM_NOISE_GATE */
 
 static int cmd_slim(int argc, char **argv)
 {
@@ -193,6 +201,7 @@ static int cmd_slim(int argc, char **argv)
     return model_store_set_slim_sync(val);
 }
 
+#ifdef CONFIG_ESP_NAM_TONE_EQ
 static void print_eq_status(int enabled, float bass, float mid, float treble)
 {
     printf("eq %s  bass %.1f (%+.1f dB @ %d Hz)  mid %.1f (%+.1f dB @ %d Hz)  treble %.1f (%+.1f dB @ %d Hz)\n",
@@ -250,6 +259,7 @@ static int cmd_eq(int argc, char **argv)
     printf("eq [<bass 0..10> <mid 0..10> <treble 0..10> | flat | on | off]\n");
     return 1;
 }
+#endif /* CONFIG_ESP_NAM_TONE_EQ */
 
 static const char *route_name(int route)
 {
@@ -263,11 +273,29 @@ static void print_audio_status(void)
     uac_audio_status_t uac = {};
     usb_audio_get_status(&uac);
 
-    printf("i2s_codec %s\n", stats.i2s_available ? "online (ES8388 @ 0x10)" : "offline (fallback to usb)");
+#ifdef CONFIG_ESP_NAM_CODEC
+    printf("i2s_codec %s\n", stats.i2s_available ? "online (ES8388 @ 0x10)"
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
+                                                 : "offline (fallback to usb)");
+#else
+                                                 : "offline (timer pacer)");
+#endif
+#else
+    printf("i2s_codec disabled (CONFIG_ESP_NAM_CODEC=n)\n");
+#endif
+
     printf("in_route  pref=%s active=%s%s\n", route_name(stats.in_route_pref), route_name(stats.in_route_active),
-           (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
+           (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S &&
+            stats.in_route_active == AUDIO_ROUTE_USB)
+               ? " (fallback)"
+               : "");
     printf("out_route pref=%s active=%s%s\n", route_name(stats.out_route_pref), route_name(stats.out_route_active),
-           (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
+           (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S &&
+            stats.out_route_active == AUDIO_ROUTE_USB)
+               ? " (fallback)"
+               : "");
+
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
     printf("usb_host  %s\n", uac.initialized ? "ready (OTG_HS Type-A)" : "offline");
 
     if (uac.rx.connected && uac.rx.format_supported) {
@@ -297,6 +325,9 @@ static void print_audio_status(void)
     } else {
         printf("usb_tx    disconnected (vol=%d%%)\n", stats.usb_out_vol);
     }
+#else
+    printf("usb_host  disabled (CONFIG_ESP_NAM_USB_AUDIO=n)\n");
+#endif
 
     const size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
     printf("l2mem_dma_free %lu\n", static_cast<unsigned long>(dma_free));
@@ -305,12 +336,22 @@ static void print_audio_status(void)
 static int parse_route_arg(const char *arg, int *out_route)
 {
     if (strcasecmp(arg, "i2s") == 0) {
+#ifdef CONFIG_ESP_NAM_CODEC
         *out_route = AUDIO_ROUTE_I2S;
         return 0;
+#else
+        printf("i2s codec is disabled (CONFIG_ESP_NAM_CODEC=n)\n");
+        return -2;
+#endif
     }
     if (strcasecmp(arg, "usb") == 0) {
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
         *out_route = AUDIO_ROUTE_USB;
         return 0;
+#else
+        printf("usb audio is disabled (CONFIG_ESP_NAM_USB_AUDIO=n)\n");
+        return -2;
+#endif
     }
     return -1;
 }
@@ -326,32 +367,43 @@ static int cmd_audio(int argc, char **argv)
 
     if (argc == 3 && strcasecmp(argv[1], "in") == 0) {
         int r = 0;
-        if (parse_route_arg(argv[2], &r) != 0) {
-            printf("audio in <i2s|usb>\n");
+        const int rc = parse_route_arg(argv[2], &r);
+        if (rc != 0) {
+            if (rc == -1) {
+                printf("audio in <i2s|usb>\n");
+            }
             return 1;
         }
         audio_task_set_input_route(r);
         dsp_settings_UpdateRoutes(r, stats.out_route_pref);
         audio_task_copy_stats(&stats);
         printf("in_route pref=%s active=%s%s\n", route_name(stats.in_route_pref), route_name(stats.in_route_active),
-               (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S) ? " (ES8388 offline, fallback to usb)"
-                                                                                 : "");
+               (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S &&
+                stats.in_route_active == AUDIO_ROUTE_USB)
+                   ? " (ES8388 offline, fallback to usb)"
+                   : "");
         return 0;
     }
     if (argc == 3 && strcasecmp(argv[1], "out") == 0) {
         int r = 0;
-        if (parse_route_arg(argv[2], &r) != 0) {
-            printf("audio out <i2s|usb>\n");
+        const int rc = parse_route_arg(argv[2], &r);
+        if (rc != 0) {
+            if (rc == -1) {
+                printf("audio out <i2s|usb>\n");
+            }
             return 1;
         }
         audio_task_set_output_route(r);
         dsp_settings_UpdateRoutes(stats.in_route_pref, r);
         audio_task_copy_stats(&stats);
         printf("out_route pref=%s active=%s%s\n", route_name(stats.out_route_pref), route_name(stats.out_route_active),
-               (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S) ? " (ES8388 offline, fallback to usb)"
-                                                                                 : "");
+               (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S &&
+                stats.out_route_active == AUDIO_ROUTE_USB)
+                   ? " (ES8388 offline, fallback to usb)"
+                   : "");
         return 0;
     }
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
     if (argc == 3 && strcasecmp(argv[1], "ch") == 0) {
         char *end = nullptr;
         const long ch = strtol(argv[2], &end, 10);
@@ -376,7 +428,12 @@ static int cmd_audio(int argc, char **argv)
         printf("usb_out_vol %ld%%\n", vol);
         return 0;
     }
-    printf("audio [in <i2s|usb> | out <i2s|usb> | ch <1|2> | vol <0..100>]\n");
+#endif
+    printf("audio [in <i2s|usb> | out <i2s|usb>"
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
+           " | ch <1|2> | vol <0..100>"
+#endif
+           "]\n");
     return 1;
 }
 
@@ -401,10 +458,15 @@ static int cmd_stats(int argc, char **argv)
     const double i2s_latency_ms = using_i2s ? (BOARD_AUDIO_DMA_DESC * block_ms) : 0.0;
     constexpr double kHalfCodecDelayMs = 0.30;
     constexpr double kUsbUrbMs = 2.00;
-    double in_lat_ms = in_i2s ? (block_ms + kHalfCodecDelayMs)
-                              : (kUsbUrbMs + (1000.0 * uac.rx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ);
-    double out_lat_ms = out_i2s ? (block_ms + kHalfCodecDelayMs)
-                                : ((1000.0 * uac.tx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ + 3.0 * kUsbUrbMs);
+    const double in_lat_ms = in_i2s ? (block_ms + kHalfCodecDelayMs)
+                                    : (stats.in_route_active == AUDIO_ROUTE_USB
+                                           ? (kUsbUrbMs + (1000.0 * uac.rx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ)
+                                           : 0.0);
+    const double out_lat_ms = out_i2s ? (block_ms + kHalfCodecDelayMs)
+                                      : (stats.out_route_active == AUDIO_ROUTE_USB
+                                             ? ((1000.0 * uac.tx.ring_fill_frames) / BOARD_AUDIO_SAMPLE_RATE_HZ +
+                                                3.0 * kUsbUrbMs)
+                                             : 0.0);
     const double total_latency_ms = in_lat_ms + out_lat_ms + (using_i2s ? 0.0 : block_ms);
     const double stage_a_ms =
         (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
@@ -452,6 +514,7 @@ static int cmd_stats(int argc, char **argv)
     printf("i2s_available %d\n", stats.i2s_available);
     printf("in_route %s (pref %s)\n", route_name(stats.in_route_active), route_name(stats.in_route_pref));
     printf("out_route %s (pref %s)\n", route_name(stats.out_route_active), route_name(stats.out_route_pref));
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
     printf("usb_in_ch %d\n", stats.usb_in_ch);
     printf("usb_out_vol %d\n", stats.usb_out_vol);
     printf("usb_rx_conn %d\n", (uac.rx.connected && uac.rx.format_supported) ? 1 : 0);
@@ -460,12 +523,17 @@ static int cmd_stats(int argc, char **argv)
     printf("usb_tx_streaming %d\n", uac.tx.streaming ? 1 : 0);
     printf("usb_underruns %lu\n", static_cast<unsigned long>(uac.rx.underruns + uac.tx.underruns));
     printf("usb_overruns %lu\n", static_cast<unsigned long>(uac.rx.overruns + uac.tx.overruns));
+#endif
     printf("output_nam %d\n", stats.output_nam);
     printf("output_ir %d\n", stats.output_ir);
 
     model_store_info_t minfo = {};
     model_store_get_info(&minfo);
+#ifdef CONFIG_ESP_NAM_P4_PIE
     printf("pie_self_test %s (max_lsb_diff %d)\n", minfo.pie_self_test_ok ? "pass" : "fail", minfo.pie_self_test_diff);
+#else
+    printf("pie_self_test disabled\n");
+#endif
     printf("engine %s\n", minfo.engine);
     printf("model %s\n", minfo.name);
     printf("model_loading %d\n", minfo.loading ? 1 : 0);
@@ -477,25 +545,32 @@ static int cmd_stats(int argc, char **argv)
     printf("model_sr %.0f\n", minfo.sample_rate_hz);
     printf("model_loudness_db %.2f\n", minfo.loudness_db);
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
     ir_store_info_t irinfo = {};
     ir_store_get_info(&irinfo);
     printf("cab_ir_self_test %s (max_abs_err %.7f)\n", irinfo.self_test_ok ? "pass" : "fail", irinfo.self_test_max_err);
     printf("ir %s\n", irinfo.name);
     printf("ir_loading %d\n", irinfo.loading ? 1 : 0);
     printf("ir_taps %lu\n", static_cast<unsigned long>(irinfo.active_taps));
+    printf("ir_max_taps %d\n", CAB_IR_MAX_TAPS);
     printf("ir_wav_sr %.0f\n", irinfo.wav_sample_rate_hz);
     printf("ir_resampled %d\n", irinfo.resampled ? 1 : 0);
     printf("ir_sram %d\n", irinfo.in_sram ? 1 : 0);
     printf("ir_norm_db %.2f\n", irinfo.norm_gain_db);
+#else
+    printf("cab_ir disabled\n");
+#endif
     return 0;
 }
 
+#ifdef CONFIG_ESP_NAM_SDCARD
 static int cmd_sd(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
     return sdcard_console_report();
 }
+#endif
 
 static int cmd_models(int argc, char **argv)
 {
@@ -522,6 +597,7 @@ static int cmd_model(int argc, char **argv)
     return model_store_load(joined);
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static int cmd_irs(int argc, char **argv)
 {
     (void)argc;
@@ -563,9 +639,19 @@ static int cmd_ir(int argc, char **argv)
     dsp_settings_UpdateIrEnabled(1);
     return ir_store_load(joined);
 }
+#endif /* CONFIG_ESP_NAM_CAB_IR */
 
 void console_start(void)
 {
+    const esp_console_cmd_t audio = {
+        .command = "audio",
+        .help = "Query or set dynamic I2S/USB audio routing, USB input channel (1/2), or USB volume (0..100)",
+        .hint = "[in <i2s|usb> | out <i2s|usb> | ch <1|2> | vol <0..100>]",
+        .func = cmd_audio,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
     const esp_console_cmd_t gain = {
         .command = "gain",
         .help = "Input gain in dB, -20 to 20 (saved in NVS)",
@@ -586,36 +672,9 @@ void console_start(void)
     };
     const esp_console_cmd_t bypass = {
         .command = "bypass",
-        .help = "1 copies I2S RX to I2S TX on the CPU; 0 runs active Gate/NAM/Gain chain",
+        .help = "1 copies input to output dry; 0 runs active DSP chain",
         .hint = "<0|1>",
         .func = cmd_bypass,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
-    const esp_console_cmd_t hw_bypass = {
-        .command = "hw_bypass",
-        .help = "1 routes ES8388 post-PGA analog input directly to output mixer",
-        .hint = "<0|1>",
-        .func = cmd_hw_bypass,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
-    const esp_console_cmd_t gate = {
-        .command = "gate",
-        .help = "Input noise gate ahead of NAM. Threshold -80 to -20 dB (saved in NVS)",
-        .hint = "<dB> [release_ms] | on | off",
-        .func = cmd_gate,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
-    const esp_console_cmd_t eq = {
-        .command = "eq",
-        .help = "Post-NAM 3-band EQ (esp_ae_eq). Dials 0.0..10.0 (-12..+12 dB, 5.0=flat, saved in NVS)",
-        .hint = "[<bass> <mid> <treble> | flat | on | off]",
-        .func = cmd_eq,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
@@ -638,15 +697,6 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
-    const esp_console_cmd_t sd = {
-        .command = "sd",
-        .help = "Mount microSD on SDMMC Slot 0 and list /sdcard files",
-        .hint = nullptr,
-        .func = cmd_sd,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
     const esp_console_cmd_t models = {
         .command = "models",
         .help = "List .nam and .namb amp models on /sdcard",
@@ -665,6 +715,72 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+
+    ESP_ERROR_CHECK(esp_console_cmd_register(&audio));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
+
+#ifdef CONFIG_ESP_NAM_NOISE_GATE
+    const esp_console_cmd_t gate = {
+        .command = "gate",
+        .help = "Input noise gate ahead of NAM. Threshold -80 to -20 dB (saved in NVS)",
+        .hint = "<dB> [release_ms] | on | off",
+        .func = cmd_gate,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
+#endif
+
+#ifdef CONFIG_ESP_NAM_TONE_EQ
+    const esp_console_cmd_t eq = {
+        .command = "eq",
+        .help = "Post-NAM 3-band EQ (esp_ae_eq). Dials 0.0..10.0 (-12..+12 dB, 5.0=flat, saved in NVS)",
+        .hint = "[<bass> <mid> <treble> | flat | on | off]",
+        .func = cmd_eq,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&eq));
+#endif
+
+    ESP_ERROR_CHECK(esp_console_cmd_register(&slim));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
+
+#ifdef CONFIG_ESP_NAM_CODEC
+    const esp_console_cmd_t hw_bypass = {
+        .command = "hw_bypass",
+        .help = "1 routes ES8388 post-PGA analog input directly to output mixer",
+        .hint = "<0|1>",
+        .func = cmd_hw_bypass,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
+#endif
+
+    ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
+
+#ifdef CONFIG_ESP_NAM_SDCARD
+    const esp_console_cmd_t sd = {
+        .command = "sd",
+        .help = "Mount microSD on SDMMC Slot 0 and list /sdcard files",
+        .hint = nullptr,
+        .func = cmd_sd,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&sd));
+#endif
+
+    ESP_ERROR_CHECK(esp_console_cmd_register(&models));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&model));
+
+#ifdef CONFIG_ESP_NAM_CAB_IR
     const esp_console_cmd_t irs = {
         .command = "irs",
         .help = "List .wav Cabinet Impulse Response files on /sdcard",
@@ -683,29 +799,9 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
-    const esp_console_cmd_t audio = {
-        .command = "audio",
-        .help = "Query or set dynamic I2S/USB audio routing, USB input channel (1/2), or USB volume (0..100)",
-        .hint = "[in <i2s|usb> | out <i2s|usb> | ch <1|2> | vol <0..100>]",
-        .func = cmd_audio,
-        .argtable = nullptr,
-        .func_w_context = nullptr,
-        .context = nullptr,
-    };
-    ESP_ERROR_CHECK(esp_console_cmd_register(&audio));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&gate));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&eq));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&slim));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&bypass));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&hw_bypass));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&stats));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&sd));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&models));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&model));
     ESP_ERROR_CHECK(esp_console_cmd_register(&irs));
     ESP_ERROR_CHECK(esp_console_cmd_register(&ir));
+#endif
 
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();

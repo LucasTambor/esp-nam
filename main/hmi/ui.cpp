@@ -10,7 +10,7 @@
 #include "ir_store.h"
 #include "model_store.h"
 #include "sdcard.h"
-#include "tone_eq.h"
+#include "sdkconfig.h"
 #include "usb_audio.h"
 
 #include <cinttypes>
@@ -19,6 +19,12 @@
 #include <cstdio>
 #include <cstring>
 #include <strings.h>
+
+static inline float eq_dial_to_db_local(float dial_0_10)
+{
+    const float clamped = dial_0_10 < 0.0f ? 0.0f : (dial_0_10 > 10.0f ? 10.0f : dial_0_10);
+    return (clamped - 5.0f) * 2.4f;
+}
 
 static constexpr int kMeterSegments = 24;
 static constexpr float kMeterMinDb = -60.0f;
@@ -38,7 +44,10 @@ struct MeterColumn {
 };
 
 struct KnobWidget {
+    lv_obj_t *cell;
     lv_obj_t *arc;
+    lv_obj_t *cap;
+    lv_obj_t *lbl_hit;
     lv_obj_t *val_label;
     int min_step;
     int max_step;
@@ -85,11 +94,13 @@ static lv_obj_t *s_nam_arch_label = nullptr;
 static lv_obj_t *s_nam_loud_label = nullptr;
 
 /* Cabinet IR Selector Bar widgets */
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static lv_obj_t *s_ir_field_btn = nullptr;
 static lv_obj_t *s_ir_name_label = nullptr;
 static lv_obj_t *s_ir_meta_btn = nullptr;
 static lv_obj_t *s_ir_top_label = nullptr;
 static lv_obj_t *s_ir_sub_label = nullptr;
+#endif
 
 enum class BrowserMode : uint8_t {
     Nam = 0,
@@ -147,11 +158,13 @@ static char s_last_arch_text[32] = "";
 static char s_last_loud_text[32] = "";
 static uint32_t s_nam_border_hex = 0;
 static uint32_t s_meta_border_hex = 0;
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static char s_last_ir_text[192] = "";
 static char s_last_ir_top_text[32] = "";
 static char s_last_ir_sub_text[32] = "";
 static uint32_t s_ir_border_hex = 0;
 static uint32_t s_ir_meta_border_hex = 0;
+#endif
 static uint32_t s_tick_div = 0;
 
 static lv_color_t seg_on_color(int idx)
@@ -628,7 +641,10 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_obj_set_style_text_color(val, lv_color_hex(0x5CC8FF), 0);
     lv_obj_align(val, LV_ALIGN_TOP_MID, 0, 132);
 
+    out->cell = cell;
     out->arc = arc;
+    out->cap = cap;
+    out->lbl_hit = lbl_hit;
     out->val_label = val;
     out->min_step = min_step;
     out->max_step = max_step;
@@ -643,6 +659,27 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     out->suppress_click = false;
     out->apply_tenths = apply_fn;
     format_knob_value(out, out->last_tenths);
+}
+
+[[maybe_unused]] static void disable_knob_widget(KnobWidget *kw)
+{
+    if (kw == nullptr || kw->cell == nullptr) {
+        return;
+    }
+    lv_obj_set_style_opa(kw->cell, LV_OPA_40, 0);
+    if (kw->arc != nullptr) {
+        lv_obj_add_state(kw->arc, LV_STATE_DISABLED);
+        lv_obj_set_clickable(kw->arc, false);
+    }
+    if (kw->cap != nullptr) {
+        lv_obj_set_clickable(kw->cap, false);
+    }
+    if (kw->lbl_hit != nullptr) {
+        lv_obj_set_clickable(kw->lbl_hit, false);
+    }
+    if (kw->val_label != nullptr) {
+        lv_label_set_text(kw->val_label, "N/A");
+    }
 }
 
 static void apply_bypass_visual(int bypass)
@@ -741,13 +778,37 @@ static double compute_active_latency_ms(const audio_task_stats &stats, const uac
 
 static void update_route_pills(const audio_task_stats &stats, const uac_audio_status_t &uac)
 {
+#if !defined(CONFIG_ESP_NAM_CODEC) && !defined(CONFIG_ESP_NAM_USB_AUDIO)
+    (void)uac;
+    if (s_in_route_btn != nullptr && s_in_route_lbl != nullptr && strcmp("IN: TMR", s_last_in_route_text) != 0) {
+        snprintf(s_last_in_route_text, sizeof(s_last_in_route_text), "IN: TMR");
+        lv_label_set_text(s_in_route_lbl, "IN: TMR");
+    }
+    if (s_out_route_btn != nullptr && s_out_route_lbl != nullptr && strcmp("OUT: TMR", s_last_out_route_text) != 0) {
+        snprintf(s_last_out_route_text, sizeof(s_last_out_route_text), "OUT: TMR");
+        lv_label_set_text(s_out_route_lbl, "OUT: TMR");
+    }
+    if (s_rate_lbl != nullptr && strcmp("48k | 1.33 ms", s_last_rate_text) != 0) {
+        snprintf(s_last_rate_text, sizeof(s_last_rate_text), "48k | 1.33 ms");
+        lv_label_set_text(s_rate_lbl, "48k | 1.33 ms");
+    }
+    (void)stats;
+    return;
+#else
     if (s_in_route_btn != nullptr && s_in_route_lbl != nullptr) {
         char in_txt[32];
         uint32_t in_border = 0x2EA8FF;
         uint32_t in_bg = 0x101318;
         uint32_t in_fg = 0xD8E2F0;
         if (stats.in_route_active == AUDIO_ROUTE_I2S) {
-            snprintf(in_txt, sizeof(in_txt), "IN: I2S");
+            if (stats.i2s_available != 0) {
+                snprintf(in_txt, sizeof(in_txt), "IN: I2S");
+            } else {
+                snprintf(in_txt, sizeof(in_txt), "IN: I2S --");
+                in_border = 0xE6A23C;
+                in_bg = 0x241D14;
+                in_fg = 0xFFD280;
+            }
         } else if (uac.rx.streaming) {
             if (uac.rx.channels >= 2) {
                 snprintf(in_txt, sizeof(in_txt), "IN: USB C%d", stats.usb_in_ch);
@@ -784,7 +845,14 @@ static void update_route_pills(const audio_task_stats &stats, const uac_audio_st
         uint32_t out_bg = 0x101318;
         uint32_t out_fg = 0xD8E2F0;
         if (stats.out_route_active == AUDIO_ROUTE_I2S) {
-            snprintf(out_txt, sizeof(out_txt), "OUT: I2S");
+            if (stats.i2s_available != 0) {
+                snprintf(out_txt, sizeof(out_txt), "OUT: I2S");
+            } else {
+                snprintf(out_txt, sizeof(out_txt), "OUT: I2S --");
+                out_border = 0xE6A23C;
+                out_bg = 0x241D14;
+                out_fg = 0xFFD280;
+            }
         } else if (uac.tx.streaming) {
             snprintf(out_txt, sizeof(out_txt), "OUT: USB");
             out_border = 0x48D597;
@@ -813,10 +881,13 @@ static void update_route_pills(const audio_task_stats &stats, const uac_audio_st
 
     if (s_rate_lbl != nullptr) {
         char rate_txt[32];
-        const bool in_ready = (stats.in_route_active == AUDIO_ROUTE_I2S) || uac.rx.streaming;
-        const bool out_ready = (stats.out_route_active == AUDIO_ROUTE_I2S) || uac.tx.streaming;
+        const bool in_ready = (stats.in_route_active == AUDIO_ROUTE_I2S && stats.i2s_available != 0) || uac.rx.streaming;
+        const bool out_ready =
+            (stats.out_route_active == AUDIO_ROUTE_I2S && stats.i2s_available != 0) || uac.tx.streaming;
         if (!in_ready || !out_ready) {
-            snprintf(rate_txt, sizeof(rate_txt), "48k | USB --");
+            snprintf(rate_txt, sizeof(rate_txt), "48k | %s --",
+                     (stats.in_route_active == AUDIO_ROUTE_USB || stats.out_route_active == AUDIO_ROUTE_USB) ? "USB"
+                                                                                                             : "I2S");
         } else if (stats.in_route_active == AUDIO_ROUTE_I2S && stats.out_route_active == AUDIO_ROUTE_I2S) {
             snprintf(rate_txt, sizeof(rate_txt), "48k | 3.27 ms");
         } else {
@@ -832,8 +903,10 @@ static void update_route_pills(const audio_task_stats &stats, const uac_audio_st
         s_last_usb_ch = stats.usb_in_ch;
         lv_label_set_text_fmt(s_usb_ch_lbl, "USB In: Ch %d", stats.usb_in_ch);
     }
+#endif
 }
 
+#if defined(CONFIG_ESP_NAM_CODEC) && defined(CONFIG_ESP_NAM_USB_AUDIO)
 static void on_in_route_clicked(lv_event_t *e)
 {
     (void)e;
@@ -867,6 +940,7 @@ static void on_out_route_clicked(lv_event_t *e)
     usb_audio_get_status(&uac);
     update_route_pills(st, uac);
 }
+#endif
 
 static void on_usb_ch_clicked(lv_event_t *e)
 {
@@ -895,6 +969,7 @@ static void on_slim_pill_clicked(lv_event_t *e)
     (void)model_store_request_slim(next);
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static void on_ir_meta_clicked(lv_event_t *e)
 {
     (void)e;
@@ -909,6 +984,7 @@ static void on_ir_meta_clicked(lv_event_t *e)
     audio_task_set_ir_enabled(next);
     dsp_settings_UpdateIrEnabled(next);
 }
+#endif
 
 static void close_browser_modal(void)
 {
@@ -1101,6 +1177,7 @@ static void on_nam_browse_clicked(lv_event_t *e)
     lv_obj_set_hidden(s_modal_backdrop, false);
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static void on_ir_browse_clicked(lv_event_t *e)
 {
     (void)e;
@@ -1112,6 +1189,7 @@ static void on_ir_browse_clicked(lv_event_t *e)
     populate_browser_modal();
     lv_obj_set_hidden(s_modal_backdrop, false);
 }
+#endif
 
 static void on_modal_rescan_clicked(lv_event_t *e)
 {
@@ -1154,6 +1232,7 @@ static void on_nam_clear_clicked(lv_event_t *e)
     (void)model_store_request_load("none");
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static void on_ir_prev_clicked(lv_event_t *e)
 {
     (void)e;
@@ -1175,6 +1254,7 @@ static void on_ir_clear_clicked(lv_event_t *e)
     (void)e;
     (void)ir_store_request_load("none");
 }
+#endif
 
 static lv_obj_t *create_bar_icon_btn(lv_obj_t *parent, int w, int h, const char *symbol, lv_event_cb_t cb)
 {
@@ -1214,14 +1294,18 @@ static void update_nam_bar_state(const audio_task_stats &stats)
     uint32_t meta_border_hex = 0x262F3F;
     uint32_t text_hex = 0x8A94A6;
 
+    char ir_tag[64];
+#ifdef CONFIG_ESP_NAM_CAB_IR
     ir_store_info_t ir_info = {};
     ir_store_get_info(&ir_info);
-    char ir_tag[64];
     if (ir_info.loaded) {
         snprintf(ir_tag, sizeof(ir_tag), "Cab IR: %s", stats.ir_enabled ? "ON" : "MUTED");
     } else {
         snprintf(ir_tag, sizeof(ir_tag), "Cab IR: OFF");
     }
+#else
+    snprintf(ir_tag, sizeof(ir_tag), "Cab IR: N/A");
+#endif
 
     if (info.loading) {
         const char *stg = info.loading_stage[0] != '\0' ? info.loading_stage : "Loading model...";
@@ -1324,6 +1408,7 @@ static void update_nam_bar_state(const audio_task_stats &stats)
     }
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static void update_ir_bar_state(const audio_task_stats &stats)
 {
     if (s_ir_name_label == nullptr) {
@@ -1400,6 +1485,7 @@ static void update_ir_bar_state(const audio_task_stats &stats)
         lv_label_set_text(s_ir_sub_label, sub_buf);
     }
 }
+#endif /* CONFIG_ESP_NAM_CAB_IR */
 
 static void update_settings_modal_text(const audio_task_stats &stats)
 {
@@ -1424,6 +1510,8 @@ static void update_settings_modal_text(const audio_task_stats &stats)
     const double total_lat_ms = compute_active_latency_ms(stats, uac);
 
     char usb_rx_line[160];
+    char usb_tx_line[160];
+#ifdef CONFIG_ESP_NAM_USB_AUDIO
     if (uac.rx.connected && uac.rx.format_supported) {
         snprintf(usb_rx_line, sizeof(usb_rx_line),
                  "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Ch%d]  Fill %" PRIu32 "f  U/O %" PRIu32 "/%" PRIu32,
@@ -1437,7 +1525,6 @@ static void update_settings_modal_text(const audio_task_stats &stats)
                  stats.usb_in_ch);
     }
 
-    char usb_tx_line[160];
     if (uac.tx.connected && uac.tx.format_supported) {
         snprintf(usb_tx_line, sizeof(usb_tx_line),
                  "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Vol %d%%]  Fill %" PRIu32 "f  U/O %" PRIu32
@@ -1451,6 +1538,10 @@ static void update_settings_modal_text(const audio_task_stats &stats)
         snprintf(usb_tx_line, sizeof(usb_tx_line), "Disconnected (OTG_HS Type-A)   |   Output Volume: %d%%",
                  stats.usb_out_vol);
     }
+#else
+    snprintf(usb_rx_line, sizeof(usb_rx_line), "Disabled (CONFIG_ESP_NAM_USB_AUDIO=n)");
+    snprintf(usb_tx_line, sizeof(usb_tx_line), "Disabled (CONFIG_ESP_NAM_USB_AUDIO=n)");
+#endif
 
     char cal_line[128];
     if (info.loading) {
@@ -1466,44 +1557,68 @@ static void update_settings_modal_text(const audio_task_stats &stats)
     }
 
     char ir_line[512];
+#ifdef CONFIG_ESP_NAM_CAB_IR
     if (ir_info.loaded) {
         const unsigned long sr_khz =
             (ir_info.wav_sample_rate_hz > 0.0 && ir_info.wav_sample_rate_hz < 999000.0)
                 ? static_cast<unsigned long>(lround(ir_info.wav_sample_rate_hz / 1000.0))
                 : 48ul;
         const unsigned long ir_us = static_cast<unsigned long>(lround(ir_ms * 1000.0));
-        snprintf(ir_line, sizeof(ir_line), "%.44s (%s)   |   %lu taps (%s, %luk%s, %lu.%03lu ms)", ir_info.name,
-                 stats.ir_enabled ? "ON" : "MUTED", static_cast<unsigned long>(ir_info.active_taps),
+        snprintf(ir_line, sizeof(ir_line), "%.44s (%s)   |   %lu / %d taps (%s, %luk%s, %lu.%03lu ms)", ir_info.name,
+                 stats.ir_enabled ? "ON" : "MUTED", static_cast<unsigned long>(ir_info.active_taps), CAB_IR_MAX_TAPS,
                  ir_info.in_sram ? "L2MEM" : "PSRAM", sr_khz, ir_info.resampled ? "->48k" : "", ir_us / 1000ul,
                  ir_us % 1000ul);
     } else {
-        snprintf(ir_line, sizeof(ir_line), "None   |   FIR Self-Test: %s (max err %.6f)",
-                 ir_info.self_test_ok ? "PASS" : "FAIL", ir_info.self_test_max_err);
+        snprintf(ir_line, sizeof(ir_line), "None (max %d taps)   |   FIR Self-Test: %s (max err %.6f)",
+                 CAB_IR_MAX_TAPS, ir_info.self_test_ok ? "PASS" : "FAIL", ir_info.self_test_max_err);
     }
+#else
+    (void)ir_ms;
+    snprintf(ir_line, sizeof(ir_line), "Disabled (CONFIG_ESP_NAM_CAB_IR=n)");
+#endif
+
+    char eq_line[160];
+#ifdef CONFIG_ESP_NAM_TONE_EQ
+    snprintf(eq_line, sizeof(eq_line), "%s   |   Bass %.1f (%+.1f dB)  Mid %.1f (%+.1f dB)  Treble %.1f (%+.1f dB)",
+             stats.eq_enabled ? "ON" : "OFF", static_cast<double>(stats.eq_bass),
+             static_cast<double>(eq_dial_to_db_local(stats.eq_bass)), static_cast<double>(stats.eq_mid),
+             static_cast<double>(eq_dial_to_db_local(stats.eq_mid)), static_cast<double>(stats.eq_treble),
+             static_cast<double>(eq_dial_to_db_local(stats.eq_treble)));
+#else
+    snprintf(eq_line, sizeof(eq_line), "Disabled (CONFIG_ESP_NAM_TONE_EQ=n)");
+#endif
+
+    char pie_line[64];
+#ifdef CONFIG_ESP_NAM_P4_PIE
+    snprintf(pie_line, sizeof(pie_line), "PIE Self-Test: %s (max diff %d LSB)",
+             info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff);
+#else
+    snprintf(pie_line, sizeof(pie_line), "PIE Engine: Disabled");
+#endif
 
     const char *in_act_s = stats.in_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
     const char *out_act_s = stats.out_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
-    const char *codec_s = stats.i2s_available ? "Online (ES8388 @ 0x10)" : "Offline (Auto USB Fallback)";
+#ifdef CONFIG_ESP_NAM_CODEC
+    const char *codec_s = stats.i2s_available ? "Online (ES8388 @ 0x10)" : "Offline";
+#else
+    const char *codec_s = "Disabled";
+#endif
 
     lv_label_set_text_fmt(
         s_settings_body_label,
         "Audio Routing:      IN: %s   |   OUT: %s   |   ES8388: %s\n"
         "USB Host RX (In):   %s\n"
         "USB Host TX (Out):  %s\n"
-        "Active Engine:      %s   |   PIE Self-Test: %s (max diff %d LSB)\n"
+        "Active Engine:      %s   |   %s\n"
         "Active Model:       %s\n"
         "%s\n"
         "Cabinet IR:         %s\n"
-        "3-Band EQ:          %s   |   Bass %.1f (%+.1f dB)  Mid %.1f (%+.1f dB)  Treble %.1f (%+.1f dB)\n"
+        "3-Band EQ:          %s\n"
         "Block Processing:   %.3f ms mean  (%.3f ms peak)  /  1.333 ms budget  (%lu / %lu cyc @ %lu MHz)\n"
         "Active Latency:     %.2f ms   |   CPU0 %d%%  CPU1 %d%%   |   Played %lu  Missed %lu  I2S Err %lu\n"
         "Free Memory:        Internal %.1f KB (L2MEM DMA %.1f KB)   |   Hex PSRAM %.1f MB",
-        in_act_s, out_act_s, codec_s, usb_rx_line, usb_tx_line, info.engine, info.pie_self_test_ok ? "PASS" : "FAIL",
-        info.pie_self_test_diff, info.loading ? info.pending_name : info.name, cal_line, ir_line,
-        stats.eq_enabled ? "ON" : "OFF", static_cast<double>(stats.eq_bass),
-        static_cast<double>(tone_eq_dial_to_db(stats.eq_bass)), static_cast<double>(stats.eq_mid),
-        static_cast<double>(tone_eq_dial_to_db(stats.eq_mid)), static_cast<double>(stats.eq_treble),
-        static_cast<double>(tone_eq_dial_to_db(stats.eq_treble)), proc_ms, max_ms,
+        in_act_s, out_act_s, codec_s, usb_rx_line, usb_tx_line, info.engine, pie_line,
+        info.loading ? info.pending_name : info.name, cal_line, ir_line, eq_line, proc_ms, max_ms,
         static_cast<unsigned long>(stats.cycles_mean), static_cast<unsigned long>(stats.budget_cycles),
         static_cast<unsigned long>(cpu_hz / 1000000u), total_lat_ms, stats.cpu0_busy_pct, stats.cpu1_busy_pct,
         static_cast<unsigned long>(stats.nam_played), static_cast<unsigned long>(stats.missed),
@@ -1595,19 +1710,26 @@ static void ui_timer_cb(lv_timer_t *timer)
     apply_bypass_visual(stats.bypass);
 
     sync_knob_from_value(&s_input_knob, stats.input_gain_db);
+#ifdef CONFIG_ESP_NAM_NOISE_GATE
     sync_knob_from_value(&s_thresh_knob, stats.gate_threshold_db);
+#endif
+#ifdef CONFIG_ESP_NAM_TONE_EQ
     sync_knob_from_value(&s_bass_knob, stats.eq_bass);
     sync_knob_from_value(&s_mid_knob, stats.eq_mid);
     sync_knob_from_value(&s_treble_knob, stats.eq_treble);
+#endif
     sync_knob_from_value(&s_output_knob, stats.output_trim_db);
 
+#ifdef CONFIG_ESP_NAM_NOISE_GATE
     if (stats.gate_enabled != s_last_gate_en && !lv_obj_has_state(s_gate_switch, LV_STATE_PRESSED)) {
         s_last_gate_en = stats.gate_enabled;
         s_syncing_controls = true;
         lv_obj_set_checked(s_gate_switch, stats.gate_enabled != 0);
         s_syncing_controls = false;
     }
+#endif
 
+#ifdef CONFIG_ESP_NAM_TONE_EQ
     if (stats.eq_enabled != s_last_eq_en && s_eq_switch != nullptr &&
         !lv_obj_has_state(s_eq_switch, LV_STATE_PRESSED)) {
         s_last_eq_en = stats.eq_enabled;
@@ -1616,7 +1738,9 @@ static void ui_timer_cb(lv_timer_t *timer)
         s_syncing_controls = false;
         update_eq_state_badge(stats.eq_enabled);
     }
+#endif
 
+#ifdef CONFIG_ESP_NAM_NOISE_GATE
     const int gate_vis = (stats.gate_enabled == 0) ? 0 : (stats.gate_open ? 2 : 1);
     if (gate_vis != s_last_gate_state) {
         s_last_gate_state = gate_vis;
@@ -1631,6 +1755,7 @@ static void ui_timer_cb(lv_timer_t *timer)
             lv_obj_set_style_text_color(s_gate_state_lbl, lv_color_hex(0xE6A23C), 0);
         }
     }
+#endif
 
     s_tick_div++;
     if ((s_tick_div % 5u) == 1u) {
@@ -1638,7 +1763,9 @@ static void ui_timer_cb(lv_timer_t *timer)
         usb_audio_get_status(&uac);
         update_route_pills(stats, uac);
         update_nam_bar_state(stats);
+#ifdef CONFIG_ESP_NAM_CAB_IR
         update_ir_bar_state(stats);
+#endif
         sync_fps_label();
 
         char tel[192];
@@ -1658,7 +1785,11 @@ static void ui_timer_cb(lv_timer_t *timer)
 static void build_nam_selector_bar(lv_obj_t *rack)
 {
     lv_obj_t *bar = lv_obj_create(rack);
+#ifdef CONFIG_ESP_NAM_CAB_IR
     lv_obj_set_pos(bar, 0, 394);
+#else
+    lv_obj_set_pos(bar, 0, 430);
+#endif
     lv_obj_set_size(bar, 806, 66);
     lv_obj_set_scrollable(bar, false);
     lv_obj_set_style_bg_color(bar, lv_color_hex(0x101318), 0);
@@ -1740,6 +1871,7 @@ static void build_nam_selector_bar(lv_obj_t *rack)
     lv_obj_set_style_text_color(s_nam_loud_label, lv_color_hex(0x8A94A6), 0);
 }
 
+#ifdef CONFIG_ESP_NAM_CAB_IR
 static void build_ir_selector_bar(lv_obj_t *rack)
 {
     lv_obj_t *bar = lv_obj_create(rack);
@@ -1824,6 +1956,7 @@ static void build_ir_selector_bar(lv_obj_t *rack)
     lv_obj_set_style_text_font(s_ir_sub_label, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_ir_sub_label, lv_color_hex(0x8A94A6), 0);
 }
+#endif /* CONFIG_ESP_NAM_CAB_IR */
 
 static void build_nam_browser_modal(lv_obj_t *scr)
 {
@@ -1955,6 +2088,9 @@ static void build_settings_modal(lv_obj_t *scr)
     lv_obj_set_style_text_font(s_usb_ch_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_usb_ch_lbl, lv_color_hex(0xD8E2F0), 0);
     lv_obj_center(s_usb_ch_lbl);
+#ifndef CONFIG_ESP_NAM_USB_AUDIO
+    lv_obj_set_hidden(s_usb_ch_btn, true);
+#endif
 
     lv_obj_t *rst_btn = lv_button_create(top);
     lv_obj_set_size(rst_btn, 126, 40);
@@ -2048,7 +2184,11 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_border_width(s_in_route_btn, 1, 0);
     lv_obj_set_style_radius(s_in_route_btn, 10, 0);
     lv_obj_set_style_shadow_width(s_in_route_btn, 0, 0);
+#if defined(CONFIG_ESP_NAM_CODEC) && defined(CONFIG_ESP_NAM_USB_AUDIO)
     lv_obj_add_event_cb(s_in_route_btn, on_in_route_clicked, LV_EVENT_CLICKED, nullptr);
+#else
+    lv_obj_set_clickable(s_in_route_btn, false);
+#endif
 
     s_in_route_lbl = lv_label_create(s_in_route_btn);
     lv_label_set_text(s_in_route_lbl, "IN: I2S");
@@ -2108,7 +2248,11 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_border_width(s_out_route_btn, 1, 0);
     lv_obj_set_style_radius(s_out_route_btn, 10, 0);
     lv_obj_set_style_shadow_width(s_out_route_btn, 0, 0);
+#if defined(CONFIG_ESP_NAM_CODEC) && defined(CONFIG_ESP_NAM_USB_AUDIO)
     lv_obj_add_event_cb(s_out_route_btn, on_out_route_clicked, LV_EVENT_CLICKED, nullptr);
+#else
+    lv_obj_set_clickable(s_out_route_btn, false);
+#endif
 
     s_out_route_lbl = lv_label_create(s_out_route_btn);
     lv_label_set_text(s_out_route_lbl, "OUT: I2S");
@@ -2214,6 +2358,26 @@ void ui_init(lv_display_t *disp)
     s_last_eq_en = init_st.eq_enabled;
     lv_obj_add_event_cb(s_eq_switch, on_eq_switch_changed, LV_EVENT_VALUE_CHANGED, nullptr);
 
+#ifndef CONFIG_ESP_NAM_NOISE_GATE
+    disable_knob_widget(&s_thresh_knob);
+    lv_obj_set_style_opa(gate_box, LV_OPA_40, 0);
+    lv_label_set_text(s_gate_state_lbl, "N/A");
+    lv_obj_set_style_text_color(s_gate_state_lbl, lv_color_hex(0x6E7C94), 0);
+    lv_obj_add_state(s_gate_switch, LV_STATE_DISABLED);
+    lv_obj_set_clickable(s_gate_switch, false);
+#endif
+
+#ifndef CONFIG_ESP_NAM_TONE_EQ
+    disable_knob_widget(&s_bass_knob);
+    disable_knob_widget(&s_mid_knob);
+    disable_knob_widget(&s_treble_knob);
+    lv_obj_set_style_opa(eq_box, LV_OPA_40, 0);
+    lv_label_set_text(s_eq_state_lbl, "N/A");
+    lv_obj_set_style_text_color(s_eq_state_lbl, lv_color_hex(0x6E7C94), 0);
+    lv_obj_add_state(s_eq_switch, LV_STATE_DISABLED);
+    lv_obj_set_clickable(s_eq_switch, false);
+#endif
+
     s_bypass_btn = lv_button_create(well);
     lv_obj_set_size(s_bypass_btn, 250, 46);
     lv_obj_align(s_bypass_btn, LV_ALIGN_TOP_MID, 244, 178);
@@ -2247,7 +2411,9 @@ void ui_init(lv_display_t *disp)
     lv_obj_align(s_telemetry_label, LV_ALIGN_BOTTOM_MID, 0, -4);
 
     build_nam_selector_bar(rack);
+#ifdef CONFIG_ESP_NAM_CAB_IR
     build_ir_selector_bar(rack);
+#endif
     build_nam_browser_modal(scr);
     build_settings_modal(scr);
 
@@ -2264,7 +2430,9 @@ void ui_init(lv_display_t *disp)
     usb_audio_get_status(&init_uac);
     update_route_pills(init_st, init_uac);
     update_nam_bar_state(init_st);
+#ifdef CONFIG_ESP_NAM_CAB_IR
     update_ir_bar_state(init_st);
+#endif
     lv_timer_create(ui_timer_cb, 33, nullptr);
 
     esp_lv_adapter_unlock();

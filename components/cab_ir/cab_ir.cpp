@@ -20,7 +20,7 @@ namespace {
 
 constexpr size_t kL2MemDmaReserveBytes = 24 * 1024;
 constexpr float kPi = 3.14159265358979323846f;
-constexpr int kFadeOutTaps = 64;
+constexpr int kFadeOutTaps = (CAB_IR_MAX_TAPS / 2) < 64 ? (CAB_IR_MAX_TAPS / 2) : 64;
 
 static cab_ir_runner_fn s_parallel_runner = nullptr;
 
@@ -40,7 +40,11 @@ T *alloc_prefer_l2mem(size_t count, bool *in_sram_out)
             return ptr;
         }
     }
+#if CONFIG_SPIRAM
     ptr = static_cast<T *>(heap_caps_aligned_alloc(128, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#else
+    ptr = static_cast<T *>(heap_caps_aligned_alloc(128, bytes, MALLOC_CAP_8BIT));
+#endif
     if (ptr != nullptr) {
         if (in_sram_out != nullptr) {
             *in_sram_out = false;
@@ -588,7 +592,7 @@ IRAM_ATTR void cab_ir_process_f32(cab_ir_t *ir, float *mono_samples, int frames)
 
 bool cab_ir_self_test(float *out_max_abs_err)
 {
-    constexpr size_t kTestTaps = 1024;
+    constexpr size_t kTestTaps = CAB_IR_MAX_TAPS;
     constexpr int kBlocks = 3;
     constexpr int kTotalFrames = kBlocks * CAB_IR_MAX_FRAMES;
 

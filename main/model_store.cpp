@@ -3,16 +3,18 @@
 #include "a2_lite_p4.h"
 #include "audio_task.h"
 #include "board_audio.h"
-#include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nam_amp.h"
+#ifdef CONFIG_ESP_NAM_P4_PIE
 #include "nam_p4.h"
+#endif
 #include "namb.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdcard.h"
+#include "sdkconfig.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -47,7 +49,9 @@ static const char *TAG = "model_store";
 static constexpr const char *kNvsNamespace = "nam";
 static constexpr const char *kNvsKey = "model";
 static constexpr int kMaxSubmodels = 8;
+#ifdef CONFIG_ESP_NAM_P4_PIE
 static constexpr uint32_t kA2FullWeightCount = 12146u;
+#endif
 
 enum class ReqKind : uint8_t {
     None = 0,
@@ -249,6 +253,7 @@ static void nvs_erase_model(void)
     nvs_close(handle);
 }
 
+#ifdef CONFIG_ESP_NAM_P4_PIE
 static bool read_p4cache_file(const std::string &cache_path, NamP4CalibrationBlob *out)
 {
     FILE *fp = fopen(cache_path.c_str(), "rb");
@@ -273,6 +278,7 @@ static void write_p4cache_file(const std::string &cache_path, const NamP4Calibra
         ESP_LOGI(TAG, "saved calibration cache %s (%u bytes)", cache_path.c_str(), static_cast<unsigned>(sizeof(blob)));
     }
 }
+#endif /* CONFIG_ESP_NAM_P4_PIE */
 
 static int extract_arch_channels(const std::string &arch, const nlohmann::json &cfg)
 {
@@ -411,6 +417,7 @@ static void apply_json_metadata(nam::DSP &dsp, const nam::ModelMetadata &meta)
     }
 }
 
+#ifdef CONFIG_ESP_NAM_P4_PIE
 static std::unique_ptr<nam::DSP> instantiate_p4_a2_with_cache(std::vector<float> weights, double sample_rate,
                                                               const std::string &model_path,
                                                               EngineBuildOutcome *outcome)
@@ -436,6 +443,7 @@ static std::unique_ptr<nam::DSP> instantiate_p4_a2_with_cache(std::vector<float>
     outcome->rms_error = produced.rms_error;
     return dsp;
 }
+#endif /* CONFIG_ESP_NAM_P4_PIE */
 
 static std::unique_ptr<nam::DSP> build_nam_dsp_from_json(const nlohmann::json &j, const std::string &model_path,
                                                          float slim_val, ParsedMeta *meta, EngineBuildOutcome *outcome)
@@ -470,13 +478,19 @@ static std::unique_ptr<nam::DSP> build_nam_dsp_from_json(const nlohmann::json &j
         if (nam::wavenet::a2_fast::is_a2_shape(j["config"], &a2_ch)) {
             nam::verify_config_version(top_meta.version);
             const double sr = top_meta.sample_rate > 0.0 ? top_meta.sample_rate : 48000.0;
-            std::vector<float> weights = j.at("weights").get<std::vector<float>>();
+#ifdef CONFIG_ESP_NAM_P4_PIE
             if (a2_ch == 8) {
+                std::vector<float> weights = j.at("weights").get<std::vector<float>>();
                 auto dsp = instantiate_p4_a2_with_cache(std::move(weights), sr, model_path, outcome);
                 apply_json_metadata(*dsp, top_meta);
                 return dsp;
             }
+#else
+            (void)model_path;
+            (void)outcome;
+#endif
             if (a2_ch == 3) {
+                std::vector<float> weights = j.at("weights").get<std::vector<float>>();
                 set_loading_stage(75, "Prewarming A2 3ch float");
                 return nam::create_dsp(nam::wavenet::a2_lite_p4::create_a2_lite_p4_config(sr), std::move(weights),
                                        top_meta);
@@ -532,6 +546,7 @@ static void inspect_namb_bytes(const uint8_t *data, size_t size, ParsedMeta *met
     }
 }
 
+#ifdef CONFIG_ESP_NAM_P4_PIE
 static std::unique_ptr<nam::DSP> try_build_namb_p4(const uint8_t *data, size_t size, const ParsedMeta &meta,
                                                    const std::string &model_path, EngineBuildOutcome *outcome)
 {
@@ -566,6 +581,7 @@ static std::unique_ptr<nam::DSP> try_build_namb_p4(const uint8_t *data, size_t s
     }
     return dsp;
 }
+#endif /* CONFIG_ESP_NAM_P4_PIE */
 
 static std::vector<uint8_t> read_binary_file(const char *path)
 {
@@ -671,7 +687,7 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
         return;
     }
 
-    const std::string path_str = std::string(BSP_SD_MOUNT_POINT) + "/" + name;
+    const std::string path_str = std::string(SDCARD_MOUNT_POINT) + "/" + name;
     const char *path = path_str.c_str();
     struct stat st = {};
     if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) {
@@ -702,7 +718,9 @@ static void perform_load(const char *name, bool clear_nvs_on_missing)
             std::vector<uint8_t> raw = read_binary_file(path);
             inspect_namb_bytes(raw.data(), raw.size(), &meta);
             worker_yield();
+#ifdef CONFIG_ESP_NAM_P4_PIE
             next = try_build_namb_p4(raw.data(), raw.size(), meta, path_str, &outcome);
+#endif
             if (!next) {
                 next = nam::get_dsp_namb(raw.data(), raw.size());
             }
@@ -827,7 +845,7 @@ int model_store_scan_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files
         model_store_mark_sd_absent();
         return -1;
     }
-    DIR *dir = opendir(BSP_SD_MOUNT_POINT);
+    DIR *dir = opendir(SDCARD_MOUNT_POINT);
     if (dir == nullptr) {
         model_store_mark_sd_absent();
         return -1;
@@ -847,7 +865,7 @@ int model_store_scan_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files
             continue;
         }
         if (entry->d_type == DT_UNKNOWN) {
-            const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
+            const std::string full = std::string(SDCARD_MOUNT_POINT) + "/" + entry->d_name;
             struct stat st = {};
             if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
                 continue;
@@ -1043,6 +1061,7 @@ void model_store_init(void)
     ensure_locks();
     nam::namb_init();
 
+#ifdef CONFIG_ESP_NAM_P4_PIE
     int max_diff = 0;
     const bool pie_ok = nam_p4_self_test(&max_diff);
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
@@ -1055,13 +1074,18 @@ void model_store_init(void)
     } else {
         ESP_LOGE(TAG, "nam_p4 Xesppie self-test FAIL (max_lsb_diff=%d)", max_diff);
     }
+#endif
 
     if (s_worker_task == nullptr) {
+#if CONFIG_SPIRAM
         const uint32_t stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
         if (xTaskCreatePinnedToCoreWithCaps(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0,
                                             stack_caps) != pdPASS) {
             xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
         }
+#else
+        xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
+#endif
     }
 
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
@@ -1229,7 +1253,7 @@ int model_store_list(void)
     model_store_info_t cur = {};
     model_store_get_info(&cur);
     for (int i = 0; i < count; ++i) {
-        const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + files[i];
+        const std::string full = std::string(SDCARD_MOUNT_POINT) + "/" + files[i];
         struct stat st = {};
         const unsigned long kb =
             (stat(full.c_str(), &st) == 0) ? static_cast<unsigned long>((st.st_size + 512) / 1024) : 0ul;
