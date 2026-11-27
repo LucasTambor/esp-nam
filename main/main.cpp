@@ -1,4 +1,3 @@
-#include "activations.h"
 #include "audio_task.h"
 #include "board_audio.h"
 #include "dsp_settings.h"
@@ -6,12 +5,10 @@
 #include "esp_log.h"
 #include "ir_store.h"
 #include "model_store.h"
-#include "namb.h"
 #include "nvs_flash.h"
 #include "sdcard.h"
 #include "sdkconfig.h"
 #include "usb_audio.h"
-#include "version.h"
 
 #ifdef CONFIG_ESP_NAM_M144_CTRL
 #include "audio_module.h"
@@ -30,8 +27,7 @@ static const char *TAG = "esp-nam";
 
 extern "C" void app_main(void)
 {
-    ESP_LOGI(TAG, "NAM core %d.%d.%d", NEURAL_AMP_MODELER_DSP_VERSION_MAJOR,
-             NEURAL_AMP_MODELER_DSP_VERSION_MINOR, NEURAL_AMP_MODELER_DSP_VERSION_PATCH);
+    ESP_LOGI(TAG, "ESP-NAM RISC-V PIE engine (Xesppie 3ch/8ch WaveNet A2)");
 
     esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -92,10 +88,6 @@ extern "C" void app_main(void)
     esp_log_level_set("i2s_common", ESP_LOG_ERROR);
     esp_log_level_set("I2S_IF", ESP_LOG_ERROR);
 #endif /* CONFIG_ESP_NAM_CODEC */
-
-    /* LSTM cells read this flag. The default path calls libm tanhf per sample. */
-    nam::activations::Activation::enable_fast_tanh();
-    nam::namb_init();
 
 #ifdef CONFIG_ESP_NAM_USB_AUDIO
     const esp_err_t usb_err = usb_audio_init();

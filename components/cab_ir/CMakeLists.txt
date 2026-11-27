@@ -9,7 +9,8 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        nam
+        esp_common
+    PRIV_REQUIRES
         espressif__esp_audio_effects
         espressif__esp-dsp
         heap

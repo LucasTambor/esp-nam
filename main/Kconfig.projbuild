@@ -58,15 +58,6 @@ menu "ESP-NAM Configuration"
 
     menu "DSP Engine & Signal Chain"
 
-        config ESP_NAM_P4_PIE
-            bool "ESP32-P4 Xesppie 128-bit SIMD Engine (8ch A2-Full)"
-            depends on IDF_TARGET_ESP32P4
-            default y
-            help
-                Custom int16 Xesppie vector kernels (components/nam_p4) for
-                8-channel WaveNet A2-Full models. When disabled (or on non-ESP32-P4
-                SoCs), 8-channel models fall back automatically to NAM Core float32.
-
         config ESP_NAM_NOISE_GATE
             bool "Input Envelope Noise Gate"
             default y

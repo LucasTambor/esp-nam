@@ -5,15 +5,13 @@
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 
-#include <NAM/wav.h>
-
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
-#include <filesystem>
 #include <vector>
 
 namespace {
@@ -464,6 +462,175 @@ esp_err_t cab_ir_create_from_taps(const float *taps, size_t tap_count, uint32_t 
     return ESP_OK;
 }
 
+static uint32_t read_u32_le(const uint8_t *b, int n)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < n; ++i) {
+        v |= static_cast<uint32_t>(b[i]) << (8 * i);
+    }
+    return v;
+}
+
+/* Standalone RIFF/WAVE decoder (16/24/32-bit PCM, IEEE float32, WAVE_FORMAT_EXTENSIBLE).
+ * Extracts channel 0 (Left) and caps read length to what CAB_IR_MAX_TAPS requires. */
+static bool load_wav_ir_mono(const char *wav_path, uint32_t target_sr_hz, std::vector<float> *out_mono,
+                             double *out_wav_sr, int *out_wav_ch, size_t *out_total_frames, char *err_buf,
+                             size_t err_len)
+{
+    auto fail = [&](const char *msg) -> bool {
+        if (err_buf != nullptr && err_len > 0) {
+            std::snprintf(err_buf, err_len, "%s", msg);
+        }
+        return false;
+    };
+
+    FILE *fp = std::fopen(wav_path, "rb");
+    if (fp == nullptr) {
+        return fail("Cannot open WAV file");
+    }
+    if (std::fseek(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return fail("WAV seek failed");
+    }
+    const long fsz = std::ftell(fp);
+    if (fsz < 12) {
+        std::fclose(fp);
+        return fail("Missing RIFF/WAVE header");
+    }
+    const uint64_t file_size = static_cast<uint64_t>(fsz);
+    std::rewind(fp);
+
+    uint8_t hdr[12]{};
+    if (std::fread(hdr, 1, 12, fp) != 12 || std::memcmp(hdr, "RIFF", 4) != 0 ||
+        std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+        std::fclose(fp);
+        return fail("Expected RIFF/WAVE header");
+    }
+    const uint64_t riff_end = std::min<uint64_t>(file_size, static_cast<uint64_t>(read_u32_le(hdr + 4, 4)) + 8ull);
+
+    bool have_fmt = false;
+    bool have_data = false;
+    uint32_t format = 0, channels = 0, rate = 0, align = 0, bits = 0, data_size = 0;
+    long data_pos = 0;
+
+    for (uint64_t pos = 12; pos + 8 <= riff_end;) {
+        if (std::fseek(fp, static_cast<long>(pos), SEEK_SET) != 0) {
+            break;
+        }
+        uint8_t chdr[8]{};
+        if (std::fread(chdr, 1, 8, fp) != 8) {
+            break;
+        }
+        const uint32_t csize = read_u32_le(chdr + 4, 4);
+        const uint64_t padded = static_cast<uint64_t>(csize) + (csize & 1u);
+        pos += 8;
+        if (pos + csize > file_size) {
+            std::fclose(fp);
+            return fail("Truncated RIFF chunk");
+        }
+
+        if (std::memcmp(chdr, "fmt ", 4) == 0) {
+            if (have_fmt || csize < 16) {
+                std::fclose(fp);
+                return fail("Invalid WAV fmt chunk");
+            }
+            uint8_t fmt[40]{};
+            const size_t rd = std::min<size_t>(csize, sizeof(fmt));
+            if (std::fread(fmt, 1, rd, fp) != rd) {
+                std::fclose(fp);
+                return fail("Truncated WAV fmt chunk");
+            }
+            format = read_u32_le(fmt, 2);
+            channels = read_u32_le(fmt + 2, 2);
+            rate = read_u32_le(fmt + 4, 4);
+            align = read_u32_le(fmt + 12, 2);
+            bits = read_u32_le(fmt + 14, 2);
+
+            if (format == 65534u) {
+                static const uint8_t kGuidTail[12] = {0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71};
+                if (csize < 40 || std::memcmp(fmt + 28, kGuidTail, sizeof(kGuidTail)) != 0) {
+                    std::fclose(fp);
+                    return fail("Unsupported extensible WAV subtype");
+                }
+                const uint32_t valid_bits = read_u32_le(fmt + 18, 2);
+                format = read_u32_le(fmt + 24, 4);
+                if (valid_bits == 0 || valid_bits > bits || (format == 3u && valid_bits != bits)) {
+                    std::fclose(fp);
+                    return fail("Invalid extensible WAV valid_bits");
+                }
+            }
+            if (channels < 1 || channels > 8 || rate == 0 ||
+                !((format == 1u && (bits == 16 || bits == 24 || bits == 32)) || (format == 3u && bits == 32)) ||
+                align != channels * (bits / 8u)) {
+                std::fclose(fp);
+                return fail("WAV must be 16/24/32-bit PCM or 32-bit float");
+            }
+            have_fmt = true;
+        } else if (std::memcmp(chdr, "data", 4) == 0) {
+            if (!have_fmt) {
+                std::fclose(fp);
+                return fail("WAV data chunk precedes fmt");
+            }
+            data_pos = static_cast<long>(pos);
+            data_size = csize;
+            have_data = true;
+            break;
+        }
+
+        if (padded > riff_end - pos) {
+            break;
+        }
+        pos += padded;
+    }
+
+    if (!have_fmt || !have_data || data_size < align) {
+        std::fclose(fp);
+        return fail("Missing or empty WAV sample data");
+    }
+
+    const size_t total_frames = data_size / align;
+    const size_t max_needed =
+        static_cast<size_t>(std::ceil(static_cast<double>(CAB_IR_MAX_TAPS + 128) * rate / target_sr_hz)) + 128u;
+    const size_t frames_to_read = std::min(total_frames, max_needed);
+    const size_t bps = bits / 8u;
+    const double pcm_norm = (format == 1u) ? static_cast<double>(1ULL << (bits - 1u)) : 1.0;
+
+    if (std::fseek(fp, data_pos, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return fail("WAV data seek failed");
+    }
+
+    std::vector<uint8_t> raw_bytes(frames_to_read * align);
+    if (std::fread(raw_bytes.data(), 1, raw_bytes.size(), fp) != raw_bytes.size()) {
+        std::fclose(fp);
+        return fail("Truncated WAV sample stream");
+    }
+    std::fclose(fp);
+
+    out_mono->resize(frames_to_read);
+    for (size_t f = 0; f < frames_to_read; ++f) {
+        const uint8_t *sp = raw_bytes.data() + f * align; /* Channel 0 (Left) */
+        const uint32_t raw = read_u32_le(sp, static_cast<int>(bps));
+        float sample = 0.0f;
+        if (format == 3u) {
+            std::memcpy(&sample, &raw, sizeof(sample));
+            if (!std::isfinite(sample)) {
+                return fail("Non-finite float sample in WAV");
+            }
+        } else {
+            const int64_t signed_v =
+                (raw & (1u << (bits - 1u))) ? (static_cast<int64_t>(raw) - (1LL << bits)) : static_cast<int64_t>(raw);
+            sample = static_cast<float>(static_cast<double>(signed_v) / pcm_norm);
+        }
+        (*out_mono)[f] = sample;
+    }
+
+    *out_wav_sr = static_cast<double>(rate);
+    *out_wav_ch = static_cast<int>(channels);
+    *out_total_frames = total_frames;
+    return true;
+}
+
 esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, cab_ir_t **out_ir,
                           cab_ir_meta_t *out_meta, char *err_buf, size_t err_buf_len)
 {
@@ -476,39 +643,28 @@ esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, 
 
     double wav_sr = 0.0;
     int wav_ch = 0;
+    size_t raw_frames = 0;
     std::vector<float> decoded;
-    try {
-        decoded = nam::detail::load_wav_ir(std::filesystem::path(wav_path), wav_sr, wav_ch);
-    } catch (const std::exception &ex) {
-        if (err_buf != nullptr && err_buf_len > 0) {
-            std::snprintf(err_buf, err_buf_len, "%s", ex.what());
-        }
+    if (!load_wav_ir_mono(wav_path, target_sample_rate_hz, &decoded, &wav_sr, &wav_ch, &raw_frames, err_buf,
+                          err_buf_len)) {
         return ESP_FAIL;
     }
 
-    if (decoded.empty() || wav_ch <= 0 || wav_sr <= 0.0) {
-        if (err_buf != nullptr && err_buf_len > 0) {
-            std::snprintf(err_buf, err_buf_len, "Empty or invalid WAV impulse response");
-        }
-        return ESP_FAIL;
-    }
-
-    /* Channel 0 lies contiguously at [0 .. raw_frames - 1] (avoids stereo dual-mic phase comb). */
-    const size_t raw_frames = decoded.size() / static_cast<size_t>(wav_ch);
+    const size_t read_frames = decoded.size();
     const uint32_t src_sr_u32 = static_cast<uint32_t>(std::llround(wav_sr));
     const bool need_resample = (src_sr_u32 != target_sample_rate_hz);
 
     std::vector<float> mono_target;
     bool used_ae = false;
     if (need_resample) {
-        if (resample_with_esp_ae(decoded.data(), raw_frames, src_sr_u32, target_sample_rate_hz, &mono_target)) {
+        if (resample_with_esp_ae(decoded.data(), read_frames, src_sr_u32, target_sample_rate_hz, &mono_target)) {
             used_ae = true;
         } else {
-            mono_target = resample_cubic_fallback(decoded.data(), raw_frames, wav_sr,
+            mono_target = resample_cubic_fallback(decoded.data(), read_frames, wav_sr,
                                                   static_cast<double>(target_sample_rate_hz));
         }
     } else {
-        const size_t copy_n = std::min<size_t>(raw_frames, CAB_IR_MAX_TAPS + 1u);
+        const size_t copy_n = std::min<size_t>(read_frames, CAB_IR_MAX_TAPS + 1u);
         mono_target.assign(decoded.begin(), decoded.begin() + static_cast<std::ptrdiff_t>(copy_n));
     }
 
