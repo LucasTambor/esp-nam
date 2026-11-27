@@ -1,130 +1,320 @@
 # Architecture
 
-## Purpose
+This document describes how **ESP-NAM** works as a complete system: the hardware and analog/digital electrical integration, the guitar signal chain, the dual-core real-time scheduling pipeline, the `NAM-P4 PIE` (`Xesppie`) and `NAM Core` DSP engines, the zero-latency Cabinet IR convolver and 3-band tone stack, the ESP32-P4 memory layout, module layering, touchscreen HMI synchronization, and measured silicon benchmarks.
 
-ESP-IDF firmware that runs Neural Amp Modeler (`NAM Core`) on an **ESP32-P4X-Function-EV-Board** (ESP32-P4 chip revision v3.2, 400 MHz dual-core RISC-V, 32 MB 250 MHz Hex PSRAM) with an external **M5Stack Module Audio** (`SKU: M144`, `ES8388` codec + `STM32G030F6P6` MCU) over header `J1` and a **7-inch 1024x600 MIPI-DSI Touchscreen** (`EK79007` + `GT911`). Audio runs at 48 kHz in 64-frame blocks (`1.333 ms` period). End-to-end latency target is `<= 5.0 ms`.
+Engineering bug investigations and hardware bring-up root causes are recorded separately in [JOURNAL.md](JOURNAL.md).
 
-### Current Milestone State (M7 — Complete)
+---
 
-Complete real-time guitar amp + cabinet + tone-stack signal chain on ESP32-P4: Noise Gate + Input Gain -> 8-channel `A2-Full` `NAM-P4 PIE` (`components/nam_p4` `Xesppie` 128-bit RISC-V SIMD + `/sdcard/<file>.p4cache`) or two-core float `NAM Core` (`3ch` A2-Lite, `LSTM`, `ConvNet`, `Linear`) -> zero-latency `.wav` Cabinet IR FIR convolution (`components/cab_ir`, up to `1024` taps = `21.33 ms` in HP `L2MEM` SRAM, automatic `esp_ae_rate_cvt` polyphase resampling to `48 kHz`, `0 dB` passband loudness normalization, dual-core 8x8 rotating-register FPU + `dsps_dotprod_f32_arp4`) -> 3-band parametric tone stack (`components/tone_eq` `esp_ae_eq`: `100 Hz` Low-Shelf, `800 Hz` Peaking `Q=0.707`, `3200 Hz` High-Shelf) -> Output Trim, paired with the complete `1024x600` `ESP-NAM` touchscreen HMI (6 rotary knobs, `Noise Gate` & `EQ` switches, `NAM` & `CAB IR` selector bars + `/sdcard` modals, and Settings/Telemetry Gear Modal).
+## System Overview
 
-## Hardware
+ESP-NAM turns an **ESP32-P4X-Function-EV-Board** (`ESP32-P4` chip revision `v3.2`, two `400 MHz` 32-bit RISC-V HP cores with single-precision FPU and 128-bit `Xesppie` SIMD, `768 KB` internal HP `L2MEM` SRAM with `256 KB` L2 cache, `32 MB` `250 MHz` Hex PSRAM), an external **M5Stack Module Audio** (`SKU: M144`, Everest `ES8388` codec + `STM32G030F6P6` MCU), and a **7-inch `1024x600` MIPI-DSI Touchscreen** (`EK79007` + `GT911`) into a self-contained real-time neural guitar amp and cabinet processor.
 
-| Signal | `J1` Pin / Bus | ESP32-P4 GPIO / Rail | Peripheral Pin | Device / Role |
-| --- | --- | --- | --- | --- |
-| Audio 3.3 V | `J1` Pin 1 | `3V3` | `M144` M-Bus Pin 12 | Powers `ES8388` (`AUDIO_VDD`) and `STM32G030` |
-| Audio GND | `J1` Pin 6 | `GND` | `M144` M-Bus Pin 1 | Common ground |
-| I2C SDA | `J1` Pin 3 | `GPIO7` (`BSP_I2C_SDA`) | `M144` M-Bus Pin 17 + DSI Touch | `I2C_NUM_1`: `ES8388` `0x10`, `STM32G030` `0x33`, `GT911` `0x5D`/`0x14` |
-| I2C SCL | `J1` Pin 5 | `GPIO8` (`BSP_I2C_SCL`) | `M144` M-Bus Pin 18 + DSI Touch | Shared `I2C_NUM_1` bus |
-| I2S MCLK | `J1` Pin 7 | `GPIO23` | `M144` M-Bus Pin 22 | `I2S_NUM_0` master, `12.288 MHz` (`S1` = Config B) |
-| I2S BCK | `J1` Pin 11 | `GPIO21` | `M144` M-Bus Pin 24 | `1.536 MHz` (`S1` = Config B) |
-| I2S WS | `J1` Pin 12 | `GPIO22` | `M144` M-Bus Pin 21 | `48 kHz` |
-| I2S DOUT | `J1` Pin 26 | `GPIO32` | `M144` M-Bus Pin 23 | ESP32-P4 TX to `ES8388 DSDIN` |
-| I2S DIN | `J1` Pin 29 | `GPIO33` | `M144` M-Bus Pin 26 | `ES8388 ASDOUT` to ESP32-P4 RX |
-| LCD PWM | `J1` Pin 31 | `GPIO26` (`BSP_LCD_BACKLIGHT`) | LCD Adapter `J6` `PWM` | 7-inch LCD LEDC backlight |
-| LCD RST | `J1` Pin 38 | `GPIO27` (`BSP_LCD_RST`) | LCD Adapter `J6` `RST_LCD` | `EK79007` panel reset |
-| MIPI-DSI | Onboard FPC | Dedicated 2-lane DSI + `LDO_VO3` | LCD Adapter `J3` | `1024x600` @ 60 Hz RGB565 (`DMA2D`) |
-| MicroSD | Onboard Slot | `GPIO39..44` + `LDO_VO4` | SDMMC Slot 0 (4-bit) | High-speed FATFS at `/sdcard` |
-
-### Pin Selection & Power Domain Notes
-
-Source: `ESP32-P4X-Function-EV-Board` User Guide, `esp32_p4_function_ev_board.c`, ESP32-P4 Datasheet, `M144_sch_moduleaudio_v10.pdf`, and Everest `ES8388` Datasheet.
-
-- `GPIO21..23` (`VDD_IO_0`, 3.3 V) and `GPIO32..33` (`VDD_IO_4`, 3.3 V) avoid strapping pins (`GPIO34..38`), UART0 (`GPIO37..38`), Pad JTAG (`GPIO2..5`), USB (`GPIO19..20`, `GPIO24..25`), ESP32-C6 (`GPIO6`, `GPIO14..18`, `GPIO54`), Ethernet (`GPIO28..31`, `GPIO34..35`, `GPIO49..52`), `LDO_VO4`-powered `VDD_IO_5` (`GPIO39..48`), onboard `ES8311` (`GPIO9..13`, `GPIO53`), and LCD lines (`GPIO26..27`).
-- External jumper-wire I2C hardening: `board_audio_init_i2c()` enables the 7-cycle (`175 ns` at `40 MHz` XTAL) hardware digital glitch filter on `I2C_NUM_1` (`bsp_i2c_init()` leaves `glitch_ignore_cnt = 0`). `es8388_audio` and `audio_module` run external `M144` I2C devices (`0x10`, `0x33`) at `50 kHz` with 4-attempt bounded retries, program `ES8388` registers before enabling `12.288 MHz` `MCLK`, and set `GPIO_DRIVE_CAP_0` (`5 mA`, ~75-85 ohm source termination) on `I2S_NUM_0` output pads (`mclk`, `bclk`, `ws`, `dout`) to damp transmission-line ringing into `ES8388` Pin 1 (`MCLK`, adjacent to Pin 27/28 `SCL`/`SDA`).
-- `M144` + `ES8388` Sleeve-Return Feedback Cancellation: `M144` register `0x00 = 0x00` disables the `3.3 kOhm` `AUDIO_VDD` electret pull-up (`J1` stays AC-coupled via `R9`/`C14` to `LIN1`), `ES8388` PGA runs at `0 dB` unity (`0x09 = 0x00`, ALC off `0x12 = 0x00`), `LOUT1`/`ROUT1` are matched at `-9 dB` (`0x2E/0x2F = 0x18`, `LOUT2`/`ROUT2` off `0x04 = 0x30`), and `DACCONTROL6 = 0x18` (`DAC_INVR` + `ClickFree`) inverts `ROUT1` `180 deg` while both I2S TX slots carry identical dual-mono PCM so `I_L + I_R == 0` cancels voltage drop across the `U6` (`FSUSB42MUX`) TRRS sleeve switch.
-- `LDO_VO3` powers the MIPI-DSI D-PHY (`2500 mV` inside `bsp_display_new_with_handles`). `LDO_VO4` powers SDMMC Slot 0 (`VDD_IO_5`, `GPIO39..44`). `main/sdcard.c` calls `bsp_sdcard_unmount()` whenever `bsp_sdcard_mount()` fails so `LDO_VO4` is released and subsequent card insertions mount cleanly without reboot.
-
-## Layering
-
-Dependency points from the application (`main/`) to libraries (`components/` and managed components) only.
-
-A library takes pins, rates, and buffers as arguments. It does not embed a board pin map, a model choice, a console, or a FreeRTOS task.
-
-`main/` may include library headers. Libraries do not include `main/` headers.
-
-Submodules under `third_party/` stay unmodified except the authorized 2-line v0.6.0 fix in `third_party/nam-binary-loader/namb/get_dsp_namb.cpp` (`#include <NAM/wavenet/model.h>`, `head_dilation = 1`).
-
-## Registry decisions
-
-### Adopt
-
-- `espressif/esp32_p4_function_ev_board_noglib` `5.2.*`. Shared `I2C_NUM_1` bus (`GPIO7`/`GPIO8`), 4-bit SDMMC Slot 0 (`bsp_sdcard_mount`), `EK79007` 1024x600 MIPI-DSI (`bsp_display_new_with_handles`), and `GT911` capacitive touch (`bsp_touch_new`).
-- `espressif/esp_codec_dev` `~1.5`. `ES8388` `0x10` control and `I2S_NUM_0` full-duplex DMA.
-- `espressif/esp-dsp` `^1.8.2`. ESP32-P4 `_arp4` float dot-product (`dsps_dotprod_f32_arp4`) and `dsps_mulc_f32`.
-- `espressif/esp_audio_effects` `^1.4.5`. ESP32-P4 hardware-optimized `esp_ae_eq` 3-band biquad tone stack (`ESP_AE_BIT32`, `Q27` internal headroom) and `esp_ae_rate_cvt` (`ESP_AE_BIT32`, `complexity = 3`) for resampling non-`48 kHz` `.wav` Cabinet IRs on load.
-- `lvgl/lvgl` `^9.6.0~1` and `espressif/esp_lvgl_adapter` `^0.8.0`. Thread-safe MIPI-DSI double-partial buffer rendering (`DMA2D`) and `GT911` touch polling on Core 1 at priority `5` (stack in PSRAM).
-
-### Reject
-
-- `espressif/m5stack_core_s3`. Targets `esp32s3` only.
-- `bsp_audio_init`, `bsp_audio_codec_speaker_init`, `bsp_audio_codec_microphone_init`. Drives onboard mono `ES8311` (`I2S_NUM_1`) and `NS4150B` PA, not external stereo `ES8388`.
-- `espp/audio` `Es8388Codec`. Pulls `espp` C++ framework; `esp_codec_dev` covers full-duplex directly.
-- `espressif/esp-nn`. Quantized CNN kernels without a WaveNet dilated-stack implementation.
-- No registry component implements the `M144` `STM32G030` register protocol at `0x33`.
-
-## Module catalog
-
-| Module | Layer | Path | Role | Must not |
-| --- | --- | --- | --- | --- |
-| `nam_core` | submodule | `third_party/NeuralAmpModelerCore` | Upstream NeuralAmpModelerCore sources. | Live under `components/`. |
-| `nam-binary-loader` | submodule | `third_party/nam-binary-loader` | `.namb` binary loader (`get_dsp_namb`). | Live under `components/`. |
-| `nam` | library | `components/nam` | Compiles all `NAM Core` architectures + `nam_file.cpp`/`wav.cpp` (`WHOLE_ARCHIVE` for `ConfigParserRegistry`). | Embed a model, start a task, touch GPIO. |
-| `namb` | library | `components/namb` | `.namb` parser + A2 detector (`dsps_dotprod_f32`). | FreeRTOS headers, board pins. |
-| `nam_amp` | library | `components/nam_amp` | Sole caller of `nam::DSP::process` (`nam_amp_prepare`, `nam_amp_process`, `nam_amp_process_f32`). | Start a task, touch GPIO. |
-| `nam_p4` | library | `components/nam_p4` | ESP32-P4 128-bit RISC-V PIE (`Xesppie`) `int16` 8-channel `A2-Full` engine (`p4_a2_kernels.S`), calibrator, and `nam_p4_self_test()`. | Include FreeRTOS/VFS/board headers. |
-| `cab_ir` | library | `components/cab_ir` | Board-agnostic `.wav` Cabinet IR loader (`NAM/wav.cpp` + `esp_ae_rate_cvt`), passband normalizer, dual-core `1024`-tap float FIR convolver, and `cab_ir_self_test()`. | Embed board pins, start a task. |
-| `tone_eq` | library | `components/tone_eq` | Board-agnostic 3-band post-NAM tone stack wrapping `esp_ae_eq` (`100 Hz` Low-Shelf, `800 Hz` Peak, `3200 Hz` High-Shelf, `Q27` `int32`). | Embed board pins, start a task. |
-| `audio_module` | library | `components/audio_module` | `M144` `STM32G030` (`0x33`) mic/jack configuration and headphone detect (`50 kHz` + retry). | Write `ES8388` registers. |
-| `es8388_audio` | library | `components/es8388_audio` | Board-agnostic `ES8388` + full-duplex `I2S` open, `5 mA` pad termination, and `hw_bypass`. | Embed board pins. |
-| `esp32_p4_function_ev_board_noglib` | registry | managed | `I2C_NUM_1`, 4-bit SDMMC Slot 0, `EK79007` MIPI-DSI, `GT911` touch. | `bsp_audio_*`. |
-| `esp_lvgl_adapter` + `lvgl` | registry | managed | LVGL v9 worker task (Core 1, prio 5, PSRAM stack), DSI flush, touch input. | Preempt `audio_task`. |
-| `esp_codec_dev` | registry | managed | `ES8388` `0x10` control and `I2S_NUM_0` DMA read/write. | Be called inside `DSP::process`. |
-| `esp-dsp` | registry | managed | ESP32-P4 `_arp4` DSP kernels. | Replace NAM topology. |
-| `esp_audio_effects` | registry | managed | ESP32-P4 biquad cascade (`esp_ae_eq`) and sample-rate converter (`esp_ae_rate_cvt`). | Be mutated concurrently across tasks. |
-| `main` | application | `main/main.cpp` | Boot, `M144` setup, audio start, `sdcard_init`, `model_store_init`, `ir_store_init`, HMI init, console. | Call `DSP::process`. |
-| `board_audio` | application | `main/board_audio.c` | `J1` `I2S_NUM_0` pin map, `I2C_NUM_1` `175 ns` HW glitch filter, and `hw_bypass` wrapper. | Call `bsp_audio_init`. |
-| `audio_task` | application | `main/audio_task.cpp` | Core 0 prio 19 I2S + Gate + 3-Band EQ + Trim, Core 1 prio 22 `nam_stage_b` (`NAM + Cab IR`), mutex-guarded hold/swap. | Call `DSP::process` directly. |
-| `dsp_settings` | application | `main/dsp_settings.c` | Debounced (`400 ms`, prio 1) NVS persistence for `gain`, `outgain`, `gate`, `eq`, `ir_en`, and `slim`. | Preempt `audio_task` or `LVGL`. |
-| `sdcard` | application | `main/sdcard.c` | Thread-safe SDMMC Slot 0 mount/unmount recovery, `sd_worker` probe task, `sd` report. | Run on `audio_task`. |
-| `display_init` | application | `main/hmi/display_init.c` | `EK79007` MIPI-DSI + `GT911` touch registration on `esp_lvgl_adapter`. | Reinitialize `I2C_NUM_1`. |
-| `ui` | application | `main/hmi/ui.cpp` | `1024x600` `ESP-NAM` HMI (6 rotary knobs, Gate & EQ switches, meters, NAM & IR bars, `/sdcard` browser & Settings modals). | Perform VFS I/O in LVGL timer. |
-| `console` | application | `main/console.cpp` | USB Serial/JTAG REPL (`gain`, `outgain`, `gate`, `eq`, `slim`, `models`, `model`, `irs`, `ir`, `bypass`, `hw_bypass`, `stats`, `sd`). | Block `audio_task`. |
-| `model_store` | application | `main/model_store.cpp` | Async `model_worker` (`nam_p4` 8ch auto-dispatch, `.p4cache` I/O, `SlimmableContainer` selector, NVS `nam/model`). | Call `DSP::process` directly. |
-| `ir_store` | application | `main/ir_store.cpp` | Async `ir_worker` (`/sdcard/*.wav` scan/load via `cab_ir`, `cab_ir_self_test()`, NVS `nam/ir`). | Block `audio_task`. |
-
-## Interaction
-
-- Boot (`M7`): `app_main` initializes NVS, restores persisted Gain/Gate/EQ/IR-Enable/Slim (`slim = 1.0` 8ch default, `eq = on` flat `5.0/5.0/5.0` default, `ir_en = 1` default) via `dsp_settings_init()`, initializes hardened `I2C_NUM_1`, `audio_module`, and `board_audio`, starts `audio_task` (Core 0, prio 19) and `nam_stage_b` (Core 1, prio 22) with concurrent dual-core slice runners registered for `nam_p4`, `a2_esp_s3`, and `cab_ir`, runs `nam_p4_self_test()` and `cab_ir_self_test()`, restores NVS `nam/model` and `nam/ir` asynchronously, brings up the `ESP-NAM` HMI, and starts `nam>`.
-- Zero-Latency `.wav` Cabinet IR Convolution (`cab_ir` + `ir_store`): `cab_ir_load_wav` decodes `16/24/32-bit PCM` and `32-bit IEEE float` RIFF/WAVE files via `nam::detail::load_wav_ir` (taking channel 0 on stereo IRs to avoid dual-mic phase comb). When `wav_sample_rate_hz != 48000`, `cab_ir` resamples to `48 kHz` via `esp_ae_rate_cvt` (`ESP_AE_BIT32`, `complexity = 3`), automatically probing and stripping the polyphase resampler's exact group-delay offset on a unit impulse and applying `(src_rate / dst_rate)` integration-density compensation (`NAM/linear.cpp:69`). Taps are capped at `1024` (`21.33 ms`, with a 64-tap raised-cosine tail fade when truncating longer files), normalized across 32 log-spaced guitar passband frequencies (`120..3200 Hz`) to `0 dB` RMS unity, reversed, and placed into `~8.5 KiB` of `128`-byte-aligned HP `L2MEM` SRAM (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT`). At runtime, `cab_ir_process_f32` executes an `IRAM_ATTR` 8-frame x 8-tap rotating-register IEEE `float32` FIR kernel (`+ dsps_dotprod_f32_arp4` tail) split concurrently across Core 1 (`[0..32)`) and Core 0 (`[32..64)`) on separate `128`-byte L2 cache lines (`~0.11 ms` for `1024` taps, zero quantization noise, zero added latency).
-- Post-Cab 3-Band EQ (`tone_eq`): `nam_stage_b` outputs mono `float[64]` (`NAM + Cab IR`). On Core 0 inside `audio_task`, `tone_eq` converts `float[-1..+1]` to `Q27` `int32_t` (`+24 dB` internal headroom so simultaneous `+12 dB` boosts never clip inside intermediate biquad stages), runs `esp_ae_eq_process` (`100 Hz` Low-Shelf, `800 Hz` Peaking `Q=0.707`, `3200 Hz` High-Shelf), converts back to `float`, applies `output_trim_lin` (`Output` knob), and packs dual-mono I2S frames.
-- `NAM-P4 PIE` (`Xesppie`) Engine & `.p4cache`: Derived cleanly from MIT `NeuralAmpModelerCore` A2 equations. Each of the 23 dilated `8x8` WaveNet layers calibrates independent `15-bit` input (`Sx[li]`) and pre-activation (`Sz[li]`) scales against a multi-tone dynamic sweep (`0.04..1.50`), folding `conv_bias + rounding` and `l1x1_bias + residual_rescale` directly into the `8 x 64-bit` `QACC` hardware accumulators (`esp.ld.qacc.*`, `esp.vmulas.s16.qacc.ldbc.incp`, `esp.srcmb.s16.qacc ..., 1`) followed by a 4-cycle branchless SIMD `LeakyReLU(0.01)` (`esp.vmax.s16`, `esp.vmin.s16`, `esp.vmul.s16`, `esp.vadd.s16`) in internal `IRAM` over `~175 KiB` of internal L2MEM SRAM. The 16-tap output head executes in IEEE `float32` via `dsps_dotprod_f32_arp4`. First load writes `/sdcard/<file>.p4cache` (magic `'NP4C'`, version `3`, IEEE `CRC32` of weights, `mx[23]`, `mz[23]`, steady-state prewarm vectors, and measured float-vs-PIE `rms_error` `~1e-4 .. 2e-4`); subsequent loads restore `.p4cache` without recalibrating.
-- Dual-Core Execution & Silicon Benchmarks (`400 MHz` ESP32-P4 rev v3.2): `nam_p4` (`8ch` `A2-Full`), `A2EspS3Model<3>` (`3ch` `A2-Lite`), and `cab_ir` (`1024`-tap FIR) split every 64-frame pass concurrently across Core 1 (`[0..32)`) and Core 0 (`[32..64)` via `wait_stage_b_and_help`), completing inside the same `1.333 ms` I2S period (`total_latency_ms = 3.27 ms`). Measured `8ch` `NAM-P4 PIE`: `cycles_mean = 402,426` (`1.006 ms`, `9.69x` faster than the `3,900,021`-cycle / `9.75 ms` float baseline), `rms_error = 0.000146..0.000177`, `missed = 0`, `output_nam = 1`.
-- Bidirectional HMI & Debounced NVS: Touching `Input`, `Threshold`, `Bass`, `Middle`, `Treble`, `Output`, `Noise Gate`, `EQ`, or `CAB IR` updates `audio_task` atomics immediately and schedules a `400 ms` coalesced NVS commit on `nvs_flush` (Core 0, prio 1). Console `gain`, `outgain`, `gate`, `eq`, `slim`, `model`, `ir`, and `bypass` commands update the touchscreen on the next 30 Hz timer tick.
+Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` = `533,333` CPU cycles per block at `400 MHz`). Every stage — Noise Gate, 8-channel `A2-Full` WaveNet, `1,024`-tap Cabinet IR FIR, and 3-band biquad EQ — completes synchronously within the **same** 64-frame read-to-write period, achieving **`3.27 ms` total round-trip latency**.
 
 ```mermaid
 flowchart LR
     guitar[TRS Guitar In] --> es8388["M144 ES8388 (0x10)"]
-    es8388 <-->|"I2S0 64f @ 48kHz"| audioTask["audio_task: Gate + 3-Band EQ + Trim (Core 0, prio 19)"]
-    audioTask <-->|"Same-period <=1.25ms"| stageB["nam_stage_b: nam_p4/nam_amp + cab_ir (Core 1, prio 22)"]
-    audioTask --> es8388
-    es8388 --> phones[TRRS Stereo Headphones]
+    es8388 -->|"I2S0 RX 64f @ 48kHz"| stageA["audio_task: Noise Gate (Core 0, prio 19)"]
+    stageA -->|"Same-period handoff"| stageB["nam_stage_b: NAM + Cab IR (Core 1 prio 22 + Core 0 slice)"]
+    stageB -->|"float[64]"| postChain["audio_task: esp_ae_eq + Trim + Pack (Core 0, prio 19)"]
+    postChain -->|"I2S0 TX Dual-Mono"| es8388
+    es8388 --> phones["TRRS Headphones (180° sleeve-cancelled)"]
 
-    sdSlot["SDMMC Slot 0 (/sdcard)"] <-->|".nam / .namb"| modelWorker["model_worker (Core 0, prio 3)"]
+    sdSlot["SDMMC Slot 0 (/sdcard)"] <-->|".nam / .namb / .p4cache"| modelWorker["model_worker (Core 0, prio 3)"]
     sdSlot <-->|".wav"| irWorker["ir_worker (Core 0, prio 3)"]
     nvs["NVS (nam/*)"] <--> modelWorker
     nvs <--> irWorker
     nvs <--> nvsFlush["nvs_flush (Core 0, prio 1)"]
-    gt911["GT911 Touch (I2C1 GPIO7/8)"] --> lvglTask["ESP-NAM LVGL v9 HMI (Core 1, prio 5)"]
+
+    gt911["GT911 Touch (I2C1)"] --> lvglTask["ESP-NAM LVGL v9 HMI (Core 1, prio 5)"]
     lvglTask -->|"MIPI-DSI DMA2D"| lcd["7-inch 1024x600 LCD"]
-    lvglTask <-->|"Atomics: Gain, Out, Gate, EQ, IR, Bypass"| audioTask
-    lvglTask -.->|"Debounced 400ms"| nvsFlush
-    lvglTask -.->|"Load / Step / Slim"| modelWorker
-    lvglTask -.->|"Load / Step / Clear"| irWorker
+    lvglTask <-->|"Lock-free atomics"| stageA
+    lvglTask <-->|"Lock-free atomics"| postChain
+    lvglTask -.->|"400 ms debounce"| nvsFlush
+    lvglTask -.->|"Async requests"| modelWorker
+    lvglTask -.->|"Async requests"| irWorker
     modelWorker -->|"s_swap_mutex"| stageB
     irWorker -->|"s_swap_mutex"| stageB
 ```
 
-## Real-time rules
+---
 
-Inside the 64-frame audio path: no heap allocation, no I2C transactions, no logging, no SD card access, no LVGL lock acquisition, and no `log10f`. `LVGL` (`prio 5`) and `sd_worker` (`prio 3`) run strictly below `audio_task` (`prio 19`) and `nam_stage_b` (`prio 22`).
+## Hardware & Electrical Integration
+
+| Signal | Header / Bus | ESP32-P4 GPIO / Domain | Peripheral Connection | Role |
+| --- | --- | --- | --- | --- |
+| Audio 3.3 V | `J1` Pin 1 | `3V3` | `M144` M-Bus Pin 12 | Powers `ES8388` (`AUDIO_VDD`) and `STM32G030` |
+| Audio GND | `J1` Pin 6 | `GND` | `M144` M-Bus Pin 1 | Common ground return |
+| I2C SDA | `J1` Pin 3 | `GPIO7` (`VDD_IO_0`) | `M144` Pin 17 + DSI Touch | Shared `I2C_NUM_1`: `ES8388` `0x10`, `STM32G030` `0x33`, `GT911` `0x5D`/`0x14` |
+| I2C SCL | `J1` Pin 5 | `GPIO8` (`VDD_IO_0`) | `M144` Pin 18 + DSI Touch | Shared `I2C_NUM_1` clock |
+| I2S MCLK | `J1` Pin 7 | `GPIO23` (`VDD_IO_0`) | `M144` M-Bus Pin 22 | `I2S_NUM_0` master clock, `12.288 MHz` (`S1` = Config B) |
+| I2S BCK | `J1` Pin 11 | `GPIO21` (`VDD_IO_0`) | `M144` M-Bus Pin 24 | `1.536 MHz` bit clock (`S1` = Config B) |
+| I2S WS | `J1` Pin 12 | `GPIO22` (`VDD_IO_0`) | `M144` M-Bus Pin 21 | `48 kHz` word select (`LRCK`) |
+| I2S DOUT | `J1` Pin 26 | `GPIO32` (`VDD_IO_4`) | `M144` M-Bus Pin 23 | ESP32-P4 TX -> `ES8388 DSDIN` |
+| I2S DIN | `J1` Pin 29 | `GPIO33` (`VDD_IO_4`) | `M144` M-Bus Pin 26 | `ES8388 ASDOUT` -> ESP32-P4 RX |
+| LCD PWM | `J1` Pin 31 | `GPIO26` (`VDD_IO_0`) | LCD Adapter `J6` `PWM` | `EK79007` LEDC backlight |
+| LCD RST | `J1` Pin 38 | `GPIO27` (`VDD_IO_0`) | LCD Adapter `J6` `RST_LCD` | `EK79007` panel reset |
+| MIPI-DSI | Onboard FPC | 2-lane DSI + `LDO_VO3` | LCD Adapter `J3` | `1024x600` @ 60 Hz RGB565 (`DMA2D`) |
+| MicroSD | Onboard Slot | `GPIO39..44` (`VDD_IO_5` / `LDO_VO4`) | SDMMC Slot 0 (4-bit) | FATFS mounted at `/sdcard` |
+| Console | USB Type-C | `GPIO24..25` | USB Serial/JTAG | `/dev/ttyACM0` flash, logs, and `nam>` REPL |
+
+### Pin Selection, Signal Integrity & Analog Feedback Cancellation
+
+Sources: `ESP32-P4X-Function-EV-Board` User Guide, `esp32_p4_function_ev_board.c`, ESP32-P4 Technical Reference Manual & Datasheet, `M144_sch_moduleaudio_v10.pdf`, and Everest `ES8388` Datasheet.
+
+1. **Conflict-Free GPIO Allocation**: `GPIO21..23` (`VDD_IO_0`, fixed `3.3 V`) and `GPIO32..33` (`VDD_IO_4`, fixed `3.3 V`) avoid strapping pins (`GPIO34..38`), UART0 (`GPIO37..38`), Pad JTAG (`GPIO2..5`), USB (`GPIO19..20`, `GPIO24..25`), ESP32-C6 SDIO/control (`GPIO6`, `GPIO14..18`, `GPIO54`), Ethernet RMII/MDIO (`GPIO28..31`, `GPIO34..35`, `GPIO49..52`), `LDO_VO4`-switched `VDD_IO_5` (`GPIO39..48`), onboard `ES8311` (`GPIO9..13`, `GPIO53`), and LCD control lines (`GPIO26..27`).
+2. **External DuPont I2C/MCLK Crosstalk Mitigation**: On the `ES8388` QFN-28 package, Pin 1 (`MCLK`, `12.288 MHz`) is immediately adjacent to Pin 28 (`SDA`) and Pin 27 (`SCL`). Across jumper wires:
+   - `board_audio_init_i2c()` enables the 7-cycle (`175 ns` at `40 MHz` XTAL) hardware digital glitch filter on `I2C_NUM_1` via `i2c_ll_master_set_filter` (`bsp_i2c_init()` leaves `glitch_ignore_cnt = 0`).
+   - `es8388_audio` programs all initial `ES8388` registers *before* enabling `I2S_NUM_0` `MCLK`, configures `GPIO_DRIVE_CAP_0` (`5 mA`, `~75–85 ohm` on-die source termination) on `mclk`, `bclk`, `ws`, and `dout` to damp transmission-line ringing, and runs external audio I2C (`0x10`, `0x33`) at `50 kHz` with bounded 4-attempt retries.
+3. **TRRS Sleeve-Return Microphonic Feedback Cancellation**: On `M144`, the 4-pole TRRS headset jack (`J2`) routes headphone sleeve return current (`I_L + I_R`) through `U6` (`FSUSB42MUX`, `~6.5 ohm` `R_ON`), which is AC-coupled via `C9` into `MIC_MONO_IN` (`ES8388 LIN1`). High-gain amp models (+40 to +60 dB gain) will oscillate through this electrical ground-return coupling unless mitigated:
+   - `audio_module_set_mic_enabled(false)` (`0x00 = 0x00`) disconnects the `3.3 kOhm` `AUDIO_VDD` electret bias pull-up while keeping the `J1` TRS guitar input AC-coupled via `R9`/`C14` to `LIN1`.
+   - `ES8388` input PGA runs at `0.0 dB` unity (`0x09 = 0x00`) with ALC disabled (`0x12 = 0x00`), `LOUT2`/`ROUT2` powered down (`0x04 = 0x30`), and `LOUT1`/`ROUT1` matched at `-9 dB` (`0x2E/0x2F = 0x18`).
+   - `ES8388` `DACCONTROL6` (`0x1C = 0x18`, `DAC_INVR` + `ClickFree`) inverts `ROUT1` analog polarity by `180 deg` while ESP32-P4 transmits identical dual-mono PCM on Left and Right I2S slots in all modes (`active`, `bypass`, fallback). Stereo headphone drivers receive equal differential amplitude while sleeve currents cancel (`I_L + I_R = 0`), eliminating common-impedance feedback across `U6`.
+4. **On-Chip LDO Lifecycle**: `LDO_VO3` (`2.5 V`) powers the MIPI-DSI D-PHY. `LDO_VO4` powers `SDMMC` Slot 0 (`VDD_IO_5`). `main/sdcard.c` calls `bsp_sdcard_unmount()` whenever `bsp_sdcard_mount()` fails so `LDO_VO4` is cleanly released and hot-inserted cards mount without requiring a reset.
+
+---
+
+## Signal Chain
+
+Audio is captured from the left `ES8388` ADC channel (`LIN1`), processed in mono `float32` (`[-1.0, +1.0]` nominal) with `int16` `Xesppie` acceleration inside the 8-channel WaveNet, and packed as dual-mono `int16` PCM to both `ES8388` DAC channels:
+
+```text
+ES8388 ADC (LIN1, 16-bit @ 48 kHz)
+  -> Envelope Noise Gate (-80..-20 dB open threshold, -6 dB close hysteresis, 30 ms hold, exp release)
+  -> Input Gain (-20..+20 dB)
+  -> NAM Amplifier Engine (8ch NAM-P4 PIE int16  OR  NAM Core float32)
+  -> Automatic Model Loudness Normalization (target -18.0 dBFS)
+  -> Cabinet Impulse Response FIR (up to 1,024 taps = 21.33 ms, 0 dB passband normalized)
+  -> 3-Band Tone Stack (esp_ae_eq: 100 Hz Low-Shelf, 800 Hz Peak Q=0.707, 3.2 kHz High-Shelf, Q27 32-bit)
+  -> Output Trim (-20..+20 dB)
+  -> Hard-Clip & Round-to-Nearest-Even (fcvt.w.s rne) -> Dual-Mono I2S TX -> ES8388 DAC
+```
+
+| Stage | Bypassable | Numeric Precision | Execution Core |
+| --- | --- | --- | --- |
+| **Noise Gate** | Yes (`gate on\|off`) | `float32` envelope + gain slew | Core 0 (`audio_task`) |
+| **Input Gain** | `0.0 dB` unity default | `float32` (folded into input quantizer on `NAM-P4` / `nam_amp`) | Core 1 + Core 0 |
+| **NAM Amp** | Unload (`model none`) or Master Bypass | `int16` + `64-bit QACC` (`NAM-P4 PIE`) or `float32` (`NAM Core`) | Core 1 `[0..32)` + Core 0 `[32..64)` |
+| **Cabinet IR** | Yes (`ir on\|off` or `ir none`) | `float32` (`8x8` register-blocked FPU + `dsps_dotprod_f32_arp4`) | Core 1 `[0..32)` + Core 0 `[32..64)` |
+| **3-Band EQ** | Yes (`eq on\|off`) | `int32` `Q27` (`+24 dB` internal headroom via `esp_ae_eq`) | Core 0 (`audio_task`) |
+| **Output Trim** | `0.0 dB` unity default | `float32` -> `int16` (`fcvt.w.s rne`) | Core 0 (`audio_task`) |
+
+Two full-chain bypass paths are supported:
+- **CPU Digital Bypass (`bypass 1`)**: Copies captured left ADC samples directly to dual-mono I2S TX on Core 0 while keeping `IN`/`OUT` peak meters active.
+- **Codec Analog Bypass (`hw_bypass 1`)**: Routes `ES8388` post-PGA analog input directly to the analog output mixer (`DACCONTROL17`/`DACCONTROL20`) for zero-conversion hardware verification.
+
+---
+
+## Dual-Core Real-Time Pipeline & Latency
+
+### Task Topology
+
+| Task | Core | Priority | Stack | Role |
+| --- | --- | --- | --- | --- |
+| `nam_stage_b` | Core 1 | `22` | `12 KiB` Internal | Primary DSP worker: `NAM` forward pass + `Cabinet IR` convolution (`[0..32)` slice + orchestration) |
+| `audio_task` | Core 0 | `19` | `8 KiB` Internal | `I2S_NUM_0` DMA read/write, Noise Gate, `[32..64)` slice helper, 3-band EQ, Output Trim, peak meters |
+| `esp_lv_adapter` | Core 1 | `5` | `12 KiB` PSRAM | LVGL v9 rendering (`DMA2D` flush) + `GT911` capacitive touch polling + `30 Hz` UI sync timer |
+| `model_worker` | Core 0 | `3` | `32 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
+| `ir_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.wav` decoding, `esp_ae_rate_cvt` resampling, passband normalization |
+| `sd_worker` | Core 0 | `3` | `6 KiB` Internal | Background SDMMC Slot 0 mount/capacity probe |
+| `console_repl` | Core 0 | `2` | `16 KiB` Internal | Interactive `nam>` shell over USB Serial/JTAG |
+| `nvs_flush` | Core 0 | `1` | `3 KiB` Internal | `400 ms` coalesced NVS writer for knob and switch changes |
+
+Both FreeRTOS idle tasks are detached from the task watchdog (`idle_core_mask = 0`) so sustained DSP + 60 Hz UI rendering never triggers interrupt-context watchdog prints.
+
+### Same-Period Dual-Core Work Stealing
+
+Unlike multi-slot pipelines that introduce an extra `1.33 ms` block hop between cores, ESP-NAM completes the entire 64-frame DSP graph **within the same I2S block period**:
+
+1. `audio_task` (Core 0) wakes from `esp_codec_dev_read`, runs the Noise Gate (`~0.01 ms`), posts the 64-frame buffer to `nam_stage_b` (Core 1), and immediately enters `wait_stage_b_and_help(s_wait_budget)`.
+2. For every layer of `nam_p4` (`23` layers + head), every layer of `A2EspS3Model<3>`, and the `1,024`-tap `cab_ir` convolver, `p4_parallel_runner` publishes the upper half-block `[32..64)` via a lock-free atomic state machine (`kSliceIdle -> kSliceReady -> kSliceClaimed -> kSliceIdle`) **before** Core 1 executes `[0..32)`, so Core 1 and Core 0 compute their 32-frame halves simultaneously.
+3. If Core 0 is briefly preempted, Core 1 reclaims `[32..64)` via `compare_exchange_strong` if unclaimed so forward progress never deadlocks.
+4. `s_wait_budget` is bounded to `15/16` of the block period (`500,000` cycles = `1.250 ms`), reserving `83 us` on Core 0 for `tone_eq` (`~20 us`), output trim, and `esp_codec_dev_write`. If an unaccelerated oversized float model exceeds `1.250 ms`, Core 0 falls back cleanly to gated dry audio for that block, increments `missed`, and Core 1 yields `2 ms` afterward so `LVGL` (Core 1, prio 5) always stays responsive.
+
+### End-to-End Latency Breakdown
+
+| Contributor | Frames | Time @ 48 kHz | Notes |
+| --- | --- | --- | --- |
+| I2S RX + TX DMA (`BOARD_AUDIO_DMA_DESC = 2`) | `2 x 64` | `2.67 ms` | Synchronous same-period read -> DSP -> write (`0` extra pipeline hops) |
+| `ES8388` ADC + DAC delta-sigma filters | `~29` | `0.60 ms` | Combined converter group delay |
+| Cabinet IR & 3-Band EQ | `0` | `0.00 ms` | Causal direct-form FIR (`group_delay` stripped on resampled IRs) + minimum-phase biquads |
+| **Total Round-Trip Latency** | — | **`3.27 ms`** | Verified in `stats` (`total_latency_ms 3.27`) |
+
+---
+
+## DSP Engines
+
+### 1. `NAM-P4 PIE` Engine (`components/nam_p4`)
+
+Derived from the MIT `NeuralAmpModelerCore` A2 WaveNet equations (`23` dilated `1D` convolution layers of `8` channels, dilations `[1..512, 1..512, 1..64]`, `1x1` residual projections, `LeakyReLU(0.01)` activations, and a `16`-tap linear head; `12,146` float weights total) and custom-built for ESP32-P4's 128-bit **Processor Instruction Extensions (`Xesppie`)**:
+
+- **Per-Layer Dynamic Block Scaling**: Each layer $l \in [0, 22]$ calibrates independent `int16` scales $S_x[l]$ (layer input/residual) and $S_z[l]$ (pre-activation sum) over a deterministic multi-amplitude guitar-band excitation sweep (`0.04 .. 1.50` peak), targeting `28,000` peak `int16` utilization (`~1.4 dB` headroom below `32,767`). Forward non-clipping shift bounds enforce `shift_z >= 2` and `shift_1x1 >= 2` so layers where `LeakyReLU(0.01)` compresses large negative biases never saturate `int16` `1x1` weights.
+- **`QACC` Bias & Residual Folding (`p4_a2_kernels.S`)**: All `8` output channels of frame $t$ are accumulated simultaneously in ESP32-P4's `8 x 64-bit` vector accumulator (`QACC`):
+  - Precomputed `64-bit` constants fold `conv_bias + (1 << (shift_z - 1))` and `l1x1_bias + (1 << (shift_1x1 - 1))` directly into `esp.ld.qacc.l.hl.128.ip` / `esp.ld.qacc.h.hl.128.ip`.
+  - Dilated taps and `1x1` matrices stream through `esp.vmulas.s16.qacc.ldbc.incp` (`8` `int16 x int16` MACs per cycle with broadcast-load and pointer post-increment), followed by hardware rounded saturating right-shift `esp.srcmb.s16.qacc` (`round-half-up` via pre-added bias rounding bit).
+- **4-Cycle Branchless Vector `LeakyReLU(0.01)`**: Executed in-register across `8` channels at once using `esp.vmax.s16`, `esp.vmin.s16`, signed high-half multiply `esp.vmul.s16` (`round(0.01 * 32768) = 328`), and `esp.vadd.s16` inside `.iram1`.
+- **IEEE `float32` Output Head**: The 23 layer activations accumulate in `float32` (`_head_sum`), and the 16-tap x 8-channel output head executes in `float32` via `dsps_dotprod_f32_arp4`, preserving full output dynamic range.
+- **Boot Self-Test (`nam_p4_self_test`)**: Verifies `nam_p4_conv_leaky_slice` and `nam_p4_l1x1_residual_slice` on silicon at boot against an exact `int64` reference (`max_lsb_diff = 0`).
+
+#### `.p4cache` Binary Format (`608` bytes, little-endian)
+
+Stored at `/sdcard/<model_filename>.p4cache`. Invalidated automatically if `magic`, `version`, or the IEEE 802.3 `CRC32` of all `12,146` float weights differs:
+
+| Offset | Size (B) | Field | Description |
+| ---: | ---: | --- | --- |
+| `0` | `4` | `magic` | `0x4334504E` (`"NP4C"`) |
+| `4` | `4` | `version` | Format version (`3`) |
+| `8` | `4` | `weights_crc32` | IEEE 802.3 CRC32 over raw `float32[12146]` weights |
+| `12` | `4` | `rms_error` | Measured float-vs-PIE RMS error over validation signal (`< 1e-3`) |
+| `16` | `92` | `mx[23]` | Calibrated peak input excursion per layer (`float32[23]`) |
+| `108` | `92` | `mz[23]` | Calibrated peak pre-activation excursion per layer (`float32[23]`) |
+| `200` | `368` | `prewarm_hist[23][8]` | Settled zero-input `int16` history vector per layer |
+| `568` | `32` | `prewarm_head[8]` | Settled zero-input `float32` head history vector |
+| `600` | `8` | *(alignment tail)* | Struct tail padding to `608` bytes |
+
+### 2. `NAM Core` Float & `A2-Lite` (`components/nam`, `components/namb`, `components/nam_amp`)
+
+- `components/nam` compiles upstream `NeuralAmpModelerCore` with `WHOLE_ARCHIVE` so static `ConfigParserRegistry` constructors for `WaveNet`, `SlimmableContainer`, `LSTM`, `ConvNet`, and `Linear` remain linked. `Activation::enable_fast_tanh()` accelerates `LSTM` / `tanh` models.
+- 3-channel `A2-Lite` / `Nano` WaveNets (both `.nam` JSON and `.namb` binary, including `SlimmableContainer` at `slim 0.0`) dispatch to `A2EspS3Model<3>` (`components/namb/a2_esp_s3.cpp`), placing weights (`5.9 KiB`) and history rings (`~54 KiB`) in internal SRAM with `IRAM_ATTR` dual-core execution.
+- `components/nam_amp` is the sole caller of virtual `nam::DSP::process`, handling cooperative `prewarm()` yielding during background loads and computing `-18.0 dBFS` loudness normalization (`powf(10, (-18.0 - loudness_db) / 20)`).
+
+### 3. Zero-Latency `.wav` Cabinet IR Convolver (`components/cab_ir`)
+
+- **WAV Decoding & Stereo Policy**: Uses `nam::detail::load_wav_ir` (`NAM/wav.cpp`) supporting `16/24/32-bit PCM` and `32-bit IEEE float` (including extensible `fmt` chunks). Stereo IRs select channel 0 (`Left`) to avoid comb filtering between multi-mic captures.
+- **Anti-Aliased Resampling (`esp_ae_rate_cvt`)**: When `wav_sample_rate_hz != 48000`, `cab_ir` opens `esp_ae_rate_cvt` (`ESP_AE_BIT32`, `complexity = 3`), probes a `128`-sample unit impulse to measure and strip the exact polyphase filter group delay (preserving `0.00 ms` added latency), and scales taps by `src_rate / dst_rate` to compensate for changed convolution tap density (`NAM/linear.cpp`). Exotic non-standard rates fall back to Catmull-Rom cubic interpolation.
+- **Truncation & Passband Unity Normalization**: Taps beyond `1,024` (`21.33 ms`) receive a smooth `64`-tap (`1.33 ms`) raised-cosine fade-out. Before reversing taps, `cab_ir` evaluates $|H(e^{j\omega})|$ across `32` log-spaced guitar passband frequencies (`120 Hz .. 3200 Hz`) and normalizes RMS passband gain to `0.0 dB` (clamped to `[-24, +24 dB]`), preventing volume jumps or clipping across disparate IR packs.
+- **Dual-Core `8x8` Rotating-Register Float Kernel**: In `IRAM`, `cab_ir_convolve_slice` computes `8` consecutive output frames x `8` taps per inner iteration using `17` hardware FPU registers (`acc0..acc7`, rotating `x0..x7`, `h`) with zero stack spills and zero `fmv.s` register moves (`1.28` instructions/MAC), split across Core 1 (`[0..32)`) and Core 0 (`[32..64)`) on separate `128`-byte L2 cache lines (`dsps_dotprod_f32_arp4` handles any non-multiple-of-8 tail). Verified at boot by `cab_ir_self_test()` (`max_abs_err < 1e-4`).
+
+### 4. 3-Band Tone Stack (`components/tone_eq`)
+
+Wraps `espressif/esp_audio_effects` `esp_ae_eq` (`48 kHz`, mono, `ESP_AE_BIT32`):
+- **Bands**: `Bass` = `100 Hz` `ESP_AE_EQ_FILTER_LOW_SHELF` (`Q = 0.707`), `Middle` = `800 Hz` `ESP_AE_EQ_FILTER_PEAK` (`Q = 0.707`), `Treble` = `3200 Hz` `ESP_AE_EQ_FILTER_HIGH_SHELF` (`Q = 0.707`). Dials `0.0 .. 10.0` map linearly to `-12.0 .. +12.0 dB` (`5.0` = `0.0 dB` flat).
+- **`+24 dB` Internal Headroom**: Samples enter `esp_ae_eq_process` at `Q27` (`134,217,728.0f` inside signed `int32_t`), providing `16x` (`+24 dB`) headroom above `0 dBFS` so simultaneous `+12 dB` boosts across bands never clip intermediate biquad stages.
+- **Lock-Free Updates**: UI/CLI threads write atomic dial values and bump `s_eq_gen`; Core 0 applies `esp_ae_eq_set_filter_para` synchronously at block boundaries so `esp_ae_eq` state is never mutated concurrently across cores.
+
+---
+
+## Memory Architecture & Configuration
+
+### ESP32-P4 Memory Hierarchy
+
+| Region | Address / Size | Usage & Hardware Constraints |
+| --- | --- | --- |
+| **HP `L2MEM` SRAM** | `0x4FF00000` (`768 KB` total, `256 KB` L2 cache + `~512 KB` SRAM) | `.iram1` hot kernels, FreeRTOS/ISR/audio stacks, `NAM-P4 PIE` histories & weights, `cab_ir` buffers, `LVGL` `DOUBLE_PARTIAL` draw buffers, `I2S` & `SDMMC` DMA. Accessible to 128-bit `Xesppie` vector loads and GDMA. |
+| **LP `RTCRAM` & `SPM`** | `0x50108000` (`32 KB`), `0x30100000` (`8 KB`) | Tagged `MALLOC_CAP_INTERNAL` by ESP-IDF **without** `MALLOC_CAP_DMA`. **Inaccessible** to 128-bit HP PIE vector loads and `SDMMC` DMA. Excluded from all DSP allocations by requiring `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`. |
+| **Hex PSRAM (`32 MB`)** | External `250 MHz` (`128 B` L2 cache line) | Application `.text`/`.rodata` (`XIP`), `3 x 1.2 MB` MIPI-DSI DPI framebuffers (`73.7 MB/s` scanout), `.nam` JSON DOM & temporary float calibration arrays, NVS cache, `LVGL` / `model_worker` / `ir_worker` stacks, and float `LSTM`/`ConvNet` state. |
+
+### Internal `L2MEM` Allocation Budget (Active 8ch `NAM-P4 PIE` + `1,024`-Tap Cab IR)
+
+| Consumer | Size (approx.) | Notes |
+| --- | ---: | --- |
+| `NamP4A2Model` 23 `int16` history rings (`max_lookback + 64`) | `121.9 KiB` | `16`-byte aligned in `L2MEM` |
+| `NamP4A2Model` `int16`/`int64` weights, biases & scratch | `~53.0 KiB` | `conv_w`, `l1x1_w`, `64-bit` folded biases, block scratch |
+| `LVGL` `DOUBLE_PARTIAL` draw buffers (`1024 x 10 x 2 B x 2`) | `40.0 KiB` | Reduced from `120 KiB` (`TRIPLE_PARTIAL` 20-row) in `display_init.c` |
+| `audio_task` (`8 KiB`) + `nam_stage_b` (`12 KiB`) stacks | `20.0 KiB` | Internal SRAM for deterministic interrupt/context latency |
+| `cab_ir` `1,024`-tap `h_rev` + `x_hist` + `y_work` | `8.5 KiB` | `128`-byte cache-line aligned (`[0..31]` / `[32..63]` false-sharing free) |
+| Enforced `SDMMC` DMA reserve (`kDmaReserveBytes`) | `>= 24.0 KiB` | Guarantees 512-byte DMA bounce buffers for `/sdcard` reads/writes |
+| Remaining free internal heap headroom | `~84.0 KiB` | Verified on silicon (`92.5 KiB` free before IR, `~84 KiB` with IR) |
+
+When switching models or IRs, `model_store` and `ir_store` hold the audio pipeline via `s_swap_mutex` and **free the previous instance before allocating the next**, preventing peak `L2MEM` overlap.
+
+### Flash Partitions (`partitions.csv` at offset `0x10000`) & NVS Keys
+
+| Partition / Namespace | Offset / Key | Size / Type | Purpose |
+| --- | --- | --- | --- |
+| `nvs` | `0x11000` | `24 KiB` | Persistent user state (`nam` namespace) |
+| `phy_init` | `0x17000` | `4 KiB` | RF/PHY calibration data |
+| `factory` | `0x20000` | `8 MiB` | Application image (`esp-nam.bin` `~2.33 MiB`, `71%` free) |
+| NVS `nam/model`, `nam/ir` | string | `<= 127 B` | Active `.nam`/`.namb` model and `.wav` Cabinet IR filenames |
+| NVS `in_gain_t`, `out_trim_t`, `gate_*`, `eq_*`, `ir_en`, `slim_v5` | `i32` / `u8` | Coalesced | Persisted `400 ms` after the last knob/switch touch by `nvs_flush` |
+
+### Pinned `sdkconfig.defaults` Settings
+
+| Setting | Value | Rationale |
+| --- | --- | --- |
+| `CONFIG_ESP32P4_REV_MIN_301` | `y` | Targets ESP32-P4 silicon revision `v3.1+` (`v3.2` on EV-Board) |
+| `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400` | `y` | Full `400 MHz` HP RISC-V clock (`533,333` cycles per `1.333 ms` block) |
+| `CONFIG_SPIRAM_SPEED_250M` & `CONFIG_SPIRAM_XIP_FROM_PSRAM` | `y` | Executes cold `.text`/`.rodata` from `250 MHz` Hex PSRAM so NVS flash commits never stall instruction fetch |
+| `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | `1024` | Routes JSON DOM, STL vectors, and LVGL heap (> 1 KB) to `32 MB` PSRAM automatically |
+| `CONFIG_CACHE_L2_CACHE_256KB` & `LINE_128B` | `y` | Maximizes L2 hit rate and burst throughput for Hex PSRAM + DPI DMA |
+| `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` | `y` | Places `LVGL`, `model_worker`, and `ir_worker` stacks in PSRAM |
+| `CONFIG_ESP_SYSTEM_MEMPROT` | `n` | Disabled to avoid an ESP-IDF `v6.2-dev` `cpu_region_protect.c` PMP entry OR-mask fault on `SW_CPU_RESET` |
+| `CONFIG_BSP_LCD_DPI_BUFFER_NUMS` & `USE_DMA2D` | `3`, `y` | Tear-free MIPI-DSI scanout with hardware `DMA2D` asynchronous copy |
+
+---
+
+## Layering, Module Catalog & Registry Decisions
+
+### Layering Rules
+
+1. Dependencies point strictly one way: `main/` (application) -> `components/` & managed components (libraries) -> `third_party/` (upstream submodules).
+2. Components under `components/` accept pins, sample rates, and buffers as parameters; they never include `main/` headers, hardcode board GPIOs, or spawn FreeRTOS tasks.
+3. `components/nam_amp` is the sole caller of virtual `nam::DSP::process`.
+4. `third_party/NeuralAmpModelerCore` stays unmodified; `third_party/nam-binary-loader` carries only the 2-line v0.6.0 header/dilation compatibility fix (`#include <NAM/wavenet/model.h>`, `head_dilation = 1`).
+
+### Module Catalog
+
+| Module | Layer | Path | Responsibility |
+| --- | --- | --- | --- |
+| `NeuralAmpModelerCore` | submodule | `third_party/NeuralAmpModelerCore` | Upstream MIT C++ DSP architectures, `.nam` JSON validator, and `.wav` decoder |
+| `nam-binary-loader` | submodule | `third_party/nam-binary-loader` | Upstream MIT `.namb` binary model parser (`get_dsp_namb`) |
+| `nam` | library | `components/nam` | Builds `NeuralAmpModelerCore` (`WHOLE_ARCHIVE`, `-O3`, `NAM_SAMPLE_FLOAT`) |
+| `namb` | library | `components/namb` | `.namb` wrapper + dual-core `A2EspS3Model<3>` (`3ch` A2-Lite) in SRAM/IRAM |
+| `nam_amp` | library | `components/nam_amp` | Sole caller of `nam::DSP::process`, cooperative prewarm, `-18 dBFS` loudness gain |
+| `nam_p4` | library | `components/nam_p4` | ESP32-P4 `Xesppie` 128-bit SIMD 8-channel `A2-Full` engine, calibrator, `.p4cache` blob |
+| `cab_ir` | library | `components/cab_ir` | `.wav` loader, `esp_ae_rate_cvt` resampler, passband normalizer, dual-core `1,024`-tap FIR |
+| `tone_eq` | library | `components/tone_eq` | 3-band `100 / 800 / 3200 Hz` biquad equalizer wrapping `esp_ae_eq` (`Q27` `int32`) |
+| `es8388_audio` | library | `components/es8388_audio` | `ES8388` + full-duplex `I2S` setup, `5 mA` pad damping, `180°` sleeve cancellation, `hw_bypass` |
+| `audio_module` | library | `components/audio_module` | `M144` `STM32G030` (`0x33`) mic pull-up control and headphone jack detection |
+| `main` / `board_audio` | app | `main/main.cpp`, `main/board_audio.c` | Boot orchestration, `J1` pin map, `I2C1` `175 ns` HW glitch filter |
+| `audio_task` | app | `main/audio_task.cpp` | Dual-core real-time pipeline, Gate, EQ, Trim, atomics, `s_swap_mutex` hold/swap |
+| `model_store` / `ir_store` | app | `main/model_store.cpp`, `main/ir_store.cpp` | Async `/sdcard` scanners/loaders, `.p4cache` persistence, NVS `nam/model` & `nam/ir` |
+| `dsp_settings` / `sdcard` | app | `main/dsp_settings.c`, `main/sdcard.c` | `400 ms` debounced NVS settings writer; mutex-guarded SDMMC Slot 0 manager |
+| `display_init` / `ui` | app | `main/hmi/*` | MIPI-DSI + `GT911` init and `1024x600` `ESP-NAM` LVGL v9 interface |
+| `console` | app | `main/console.cpp` | USB Serial/JTAG `nam>` REPL and `stats` diagnostics |
+
+### ESP Component Registry Decisions
+
+- **Adopted**:
+  - `espressif/esp32_p4_function_ev_board_noglib` (`5.2.*`): Shared `I2C_NUM_1`, 4-bit `SDMMC` Slot 0 + `LDO_VO4`, `EK79007` MIPI-DSI + `LDO_VO3`, and `GT911` touch.
+  - `espressif/esp_codec_dev` (`~1.5`): `ES8388` register codec abstraction and `I2S_NUM_0` full-duplex transport.
+  - `espressif/esp-dsp` (`^1.8.2`): ESP32-P4 `_arp4` float dot-product (`dsps_dotprod_f32_arp4`) and `dsps_mulc_f32`.
+  - `espressif/esp_audio_effects` (`^1.4.5`): Hardware-optimized `esp_ae_eq` biquad cascade and `esp_ae_rate_cvt` polyphase sample-rate converter.
+  - `lvgl/lvgl` (`^9.6.0~1`) & `espressif/esp_lvgl_adapter` (`^0.8.0`): Thread-safe MIPI-DSI `DMA2D` partial rendering and `GT911` input binding.
+- **Rejected**:
+  - `bsp_audio_init` / `bsp_audio_codec_*`: Targets the onboard mono `ES8311` (`I2S_NUM_1`) and `NS4150B` speaker PA rather than external stereo `M144` `ES8388` on `J1`.
+  - `espressif/m5stack_core_s3`: `esp32s3`-only BSP.
+  - `espp/audio`: Pulls an unnecessary C++ framework where `esp_codec_dev` provides direct codec access.
+  - `espressif/esp-nn`: Image-oriented int8 CNN kernels lacking dilated WaveNet residual/head primitives.
+
+---
+
+## Touchscreen HMI & Control Synchronization
+
+- **Zero Blocking on LVGL Timer**: The `30 Hz` `ui_timer_cb` reads only lock-free `audio_task` atomics and mutex-cached snapshots (`model_store_get_info`, `ir_store_get_info`, `sdcard_get_cached_status`). Directory scans (`opendir`/`stat`) run only on explicit modal open or `sd_worker` refresh, never inside periodic render ticks.
+- **Bidirectional Control Consistency**: Touching any rotary arc knob (`Input`, `Threshold`, `Bass`, `Middle`, `Treble`, `Output`) or toggle (`Noise Gate`, `EQ`, `ACTIVE CHAIN`, `CAB IR`) updates `audio_task` atomics immediately (`< 1.33 ms` audio response) and schedules `nvs_flush`. Conversely, running CLI commands (`gain`, `outgain`, `gate`, `eq`, `slim`, `model`, `ir`, `bypass`) updates the same underlying state, and `ui_timer_cb` synchronizes knob arcs, badges, and selector bars on the next frame (skipping any arc currently held under `LV_STATE_PRESSED`).
+- **Safe Engine Hot-Swap (`s_swap_mutex`)**: Loading or clearing either a `.nam` model (`model_worker`) or a `.wav` Cabinet IR (`ir_worker`) acquires `s_swap_mutex`, raises `s_hold`, waits until both `s_stage_a_busy` and `s_stage_b_busy` clear (`<= 1.33 ms`, while `audio_task` outputs clean dry PCM), swaps pointers and resets filter delay lines, resets cycle counters, and releases `s_hold`.
+
+---
+
+## Silicon Performance & Real-Time Rules
+
+Measured on **`ESP32-P4X-Function-EV-Board` (`ESP32-P4` rev `v3.2` @ `400 MHz`)** with `1024x600` 60 Hz MIPI-DSI active (`533,333` cycles = `1.333 ms` block budget):
+
+| Configuration (`64` frames @ `48 kHz`) | Engine / Precision | Mean Cycles | Mean Time | Peak Time | Accuracy vs Float | Missed Blocks |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| **8ch `A2-Full` (`NAM Core` baseline)** | `float32` (PSRAM, 1 core) | `3,900,021` | `9.750 ms` | `9.81 ms` | Reference | Over budget |
+| **8ch `A2-Full` (`NAM-P4 PIE`)** | `int16 Xesppie` (`L2MEM`, 2 cores) | `402,426` | **`1.006 ms`** | `1.020 ms` | `RMS 1.46e-4 .. 1.77e-4` | **`0`** (`9.69x` speedup) |
+| **3ch `A2-Lite` (`A2EspS3Model<3>`)** | `float32` (`L2MEM`, 2 cores) | `249,666` | **`0.624 ms`** | `0.721 ms` | Exact IEEE `float32` | **`0`** |
+| **Cabinet IR (`1,024` taps = `21.3 ms`)** | `float32` (`L2MEM`, 2 cores) | `~44,000` | **`~0.110 ms`** | `~0.13 ms` | `max_err < 1e-5` | **`0`** |
+| **Full Chain (`8ch PIE + 1,024-tap IR + 3-Band EQ`)** | `Xesppie` + `float32` + `Q27` | `~450,000` | **`~1.13 ms`** | `< 1.25 ms` | Studio transparent | **`0`** (`3.27 ms` latency) |
+
+### Real-Time Audio Path Invariants
+
+Inside `audio_task` and `nam_stage_b` (`1.333 ms` deadline):
+1. **No** dynamic memory allocation (`malloc`, `new`, `std::vector` resize).
+2. **No** I2C transactions, VFS/SDMMC access, or NVS flash calls.
+3. **No** `ESP_LOG*`, `printf`, or UART/USB-CDC writes.
+4. **No** LVGL mutex acquisition (`esp_lv_adapter_lock`).
+5. **No** transcendental `log10f` calls on the audio thread (linear gains are precomputed on setter calls; dBFS conversion runs in UI/CLI readers).

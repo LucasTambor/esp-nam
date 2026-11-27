@@ -1,98 +1,242 @@
-# esp-nam (ESP32-P4)
+# ESP-NAM
 
-Real-time Neural Amp Modeler (`NAM Core`) firmware for the **ESP32-P4X-Function-EV-Board** (ESP32-P4 rev v3.2, 400 MHz) paired with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` codec + `STM32G030F6P6` jack controller) and the **7-inch 1024x600 MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
+Standalone real-time [Neural Amp Modeler](https://www.neuralampmodeler.com/) (`NAM Core`) guitar amplifier, cabinet impulse response (`IR`) convolver, and three-band tone stack running on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `400 MHz` dual-core RISC-V, `32 MB` `250 MHz` Hex PSRAM) with the **M5Stack Module Audio** (`SKU: M144`, `ES8388` stereo codec + `STM32G030F6P6` jack controller) and the **7-inch `1024x600` MIPI-DSI Capacitive Touchscreen** (`EK79007` + `GT911`).
 
-Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period, `2.67 ms` I2S DMA latency per direction at 2 descriptors).
+Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) at **`3.27 ms` end-to-end hardware latency** (`2.67 ms` I2S DMA + `0.60 ms` `ES8388` converter group delay).
 
-## Hardware Setup
+- **Full-size 8-channel NAM A2 models at 48 kHz.** The 23-layer, 8-channel WaveNet (`12,146` weights) executes in `1.01 ms` (`402k` cycles, `9.69x` faster than IEEE `float32`) using hand-written ESP32-P4 128-bit RISC-V PIE (`Xesppie`) vector kernels in internal `L2MEM` SRAM + `IRAM`, split concurrently across both cores with `< 2e-4` RMS error against float `NAM Core`.
+- **Direct `.nam` and `.namb` loading from microSD.** Copy standard `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. First load calibrates per-layer dynamic scales on device and writes a `608`-byte `.p4cache` beside the model so subsequent loads complete in `~0.7 s`.
+- **Multi-architecture `NAM Core` support.** 3-channel `A2-Lite` / `Nano`, `LSTM`, `ConvNet`, and `Linear` captures execute natively in IEEE `float32` via upstream `NeuralAmpModelerCore` (`3ch` `A2-Lite` runs in `0.62 ms` across both cores).
+- **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Loads `16/24/32-bit PCM` and `32-bit float` RIFF/WAVE cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
+- **Complete studio signal chain.** Pre-amp envelope **Noise Gate** + **Input Gain** -> **NAM Amp** -> **Cabinet IR** -> **3-Band `esp_ae_eq` Tone Stack** (`Bass` `100 Hz`, `Middle` `800 Hz`, `Treble` `3.2 kHz`) -> `-18 dBFS` loudness normalization + **Output Trim**, with automatic debounced NVS persistence.
+- **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with double-tap reset, 24-segment `IN`/`OUT` peak meters, touch-scrollable `/sdcard` model and IR browsers, instant `8ch PIE` / `3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
+
+---
+
+## Hardware
+
+### System Components
+
+| Component | Part / Specification | Role |
+| --- | --- | --- |
+| **Main Board** | `ESP32-P4X-Function-EV-Board` (`ESP32-P4` rev `v3.2`) | Dual-core `400 MHz` RISC-V (`Xesppie` + FPU), `768 KB` HP `L2MEM`, `32 MB` Hex PSRAM, `16 MB` QIO Flash |
+| **Audio Codec Module** | `M5Stack Module Audio` (`SKU: M144`) | External `ES8388` stereo 24-bit codec (`0x10`) + `STM32G030F6P6` TRRS/jack controller (`0x33`) |
+| **Display & Touch** | `7-inch 1024x600 MIPI-DSI` (`EK79007` + `GT911`) | 2-lane MIPI-DSI RGB565 panel (`60 Hz`, `DMA2D`) + capacitive touch (`0x5D` / `0x14`) |
+| **Storage** | Onboard MicroSD Slot (`SDMMC` Slot 0, 4-bit) | High-speed FAT32 storage mounted at `/sdcard` (`GPIO39..44`, `LDO_VO4`) for `.nam`, `.namb`, `.p4cache`, `.wav` |
+| **Console / Flash** | Onboard `USB Serial/JTAG` (`Type-C`, `/dev/ttyACM0`) | Flashing, structured boot/telemetry logs, and interactive `nam>` shell |
 
 ### 1. M5Stack Module Audio (`M144`) Switch
 
-Set the internal slide switch **`S1`** on the M5Stack Module Audio to **Config B** (CoreS3 position):
+Set the internal slide switch **`S1`** on the `M5Stack Module Audio` to **Config B** (CoreS3 position):
 
 - `M-Bus Pin 22` -> `ES8388 MCLK`
 - `M-Bus Pin 24` -> `ES8388 SCLK`
 
-### 2. Audio Jumper Connections (`ESP32-P4X J1` <-> `M144 M-Bus`)
+### 2. Audio Jumper Wiring (`ESP32-P4X J1` <-> `M144 M-Bus`)
 
-Use 9 DuPont jumper wires between the **J1** 2x20 header on the `ESP32-P4X-Function-EV-Board` and the **M-Bus** 2x15 header on the `M5Stack Module Audio` (odd pins = left column `1..29`, even pins = right column `2..30`):
+Connect 9 DuPont jumper wires between the **J1** `2x20` header on the `ESP32-P4X-Function-EV-Board` and the **M-Bus** `2x15` header on the `M5Stack Module Audio` (odd pins = left column `1..29`, even pins = right column `2..30`):
 
 | Signal | ESP32-P4X `J1` Pin | ESP32-P4 GPIO / Rail | `M144` M-Bus Pin | `M144` M-Bus Position | Notes |
 | --- | --- | --- | --- | --- | --- |
 | **3.3 V Power** | Pin 1 | `3V3` | Pin 12 | Right row 6 (`3V3`) | Powers `ES8388` and `STM32G030`. Leave M-Bus Pin 28 (`5V`) disconnected. |
-| **Ground** | Pin 6 | `GND` | Pin 1 | Left row 1 (`GND`) | Add optional second GND (`J1` Pin 9 -> `M144` Pin 3) alongside `MCLK` to minimize loop area. |
-| **I2C SDA** | Pin 3 | `GPIO7` (`BSP_I2C_SDA`) | Pin 17 | Left row 9 (`SDA`) | Shared `I2C_NUM_1` (`50 kHz` external audio + `175 ns` HW glitch filter + 4-try retry). |
+| **Ground** | Pin 6 | `GND` | Pin 1 | Left row 1 (`GND`) | Optional second `GND` (`J1` Pin 9 -> `M144` Pin 3) beside `MCLK` minimizes loop area. |
+| **I2C SDA** | Pin 3 | `GPIO7` (`BSP_I2C_SDA`) | Pin 17 | Left row 9 (`SDA`) | Shared `I2C_NUM_1` (`50 kHz` audio + `175 ns` HW glitch filter + 4x retry). |
 | **I2C SCL** | Pin 5 | `GPIO8` (`BSP_I2C_SCL`) | Pin 18 | Right row 9 (`SCL`) | Route `SDA`/`SCL` wires physically separate from `MCLK`. |
 | **I2S MCLK** | Pin 7 | `GPIO23` | Pin 22 | Right row 11 | `12.288 MHz` (`256 * Fs`, `5 mA` `GPIO_DRIVE_CAP_0` source-damped), Switch `S1` = Config B. |
-| **I2S BCK** | Pin 11 | `GPIO21` | Pin 24 | Right row 12 | `1.536 MHz` bit clock, requires Switch `S1` = Config B. |
+| **I2S BCK** | Pin 11 | `GPIO21` | Pin 24 | Right row 12 | `1.536 MHz` bit clock, Switch `S1` = Config B. |
 | **I2S WS (LRCK)** | Pin 12 | `GPIO22` | Pin 21 | Left row 11 | `48 kHz` word select. |
 | **I2S DOUT** | Pin 26 | `GPIO32` | Pin 23 | Left row 12 (`I2S_OUT`) | ESP32-P4 TX -> `ES8388 DSDIN` (DAC playback). |
 | **I2S DIN** | Pin 29 | `GPIO33` | Pin 26 | Right row 13 (`I2S_IN`) | `ES8388 ASDOUT` -> ESP32-P4 RX (ADC capture). |
 
-### 3. 7-Inch 1024x600 MIPI-DSI Touchscreen Connections
+```mermaid
+flowchart LR
+    subgraph p4Board ["ESP32-P4X-Function-EV-Board (J1)"]
+        j1_3v3["Pin 1: 3V3"]
+        j1_gnd["Pin 6: GND"]
+        j1_sda["Pin 3: GPIO7 (I2C1 SDA)"]
+        j1_scl["Pin 5: GPIO8 (I2C1 SCL)"]
+        j1_mclk["Pin 7: GPIO23 (I2S0 MCLK)"]
+        j1_bck["Pin 11: GPIO21 (I2S0 BCK)"]
+        j1_ws["Pin 12: GPIO22 (I2S0 WS)"]
+        j1_dout["Pin 26: GPIO32 (I2S0 DOUT)"]
+        j1_din["Pin 29: GPIO33 (I2S0 DIN)"]
+        j1_pwm["Pin 31: GPIO26 (LCD PWM)"]
+        j1_rst["Pin 38: GPIO27 (LCD RST)"]
+    end
+
+    subgraph m144 ["M5Stack Module Audio M144 (Switch S1 = Config B)"]
+        mb_3v3["M-Bus Pin 12: 3V3"]
+        mb_gnd["M-Bus Pin 1: GND"]
+        mb_sda["M-Bus Pin 17: SDA (0x10, 0x33)"]
+        mb_scl["M-Bus Pin 18: SCL"]
+        mb_mclk["M-Bus Pin 22: I2S_MCLK"]
+        mb_bck["M-Bus Pin 24: I2S_SCLK"]
+        mb_ws["M-Bus Pin 21: I2S_LRCK"]
+        mb_dout["M-Bus Pin 23: I2S_OUT"]
+        mb_din["M-Bus Pin 26: I2S_IN"]
+    end
+
+    subgraph lcdSub ["7-inch 1024x600 MIPI-DSI LCD Adapter"]
+        j6_pwm["J6: PWM"]
+        j6_rst["J6: RST_LCD"]
+    end
+
+    j1_3v3 --> mb_3v3
+    j1_gnd --> mb_gnd
+    j1_sda <--> mb_sda
+    j1_scl --> mb_scl
+    j1_mclk -->|"12.288 MHz"| mb_mclk
+    j1_bck -->|"1.536 MHz"| mb_bck
+    j1_ws -->|"48 kHz"| mb_ws
+    j1_dout -->|"Dual-Mono PCM"| mb_dout
+    mb_din -->|"ADC PCM"| j1_din
+    j1_pwm --> j6_pwm
+    j1_rst --> j6_rst
+```
+
+### 3. 7-Inch `1024x600` MIPI-DSI Touchscreen Connections
 
 | ESP32-P4X-Function-EV-Board | LCD Adapter Board | Notes |
 | --- | --- | --- |
 | **MIPI DSI FPC** | `J3` FPC | Use the **reverse-direction** 15-pin ribbon cable (blue/contact strips on opposite sides). |
-| `J1` Pin 38 (`GPIO27`) | `J6` `RST_LCD` | Panel reset (`BSP_LCD_RST`). |
+| `J1` Pin 38 (`GPIO27`) | `J6` `RST_LCD` | Panel hardware reset (`BSP_LCD_RST`). |
 | `J1` Pin 31 (`GPIO26`) | `J6` `PWM` | Backlight LEDC PWM (`BSP_LCD_BACKLIGHT`). |
 | External 5 V USB on LCD `J1` *(or `J1` Pin 2 `5V` + Pin 39 `GND`)* | LCD `J1` USB *(or `J6` `5V` + `GND`)* | Dedicated USB power on LCD `J1` is recommended. |
 
-### 4. MicroSD, Audio & USB Connections
+### 4. Audio Jacks & MicroSD Card Preparation
 
-1. Copy one or more `.nam` (standard Neural Amp Modeler v0.5–v0.7 JSON, including Tone3000 `SlimmableContainer` A2 files) or `.namb` amp model files — plus optional `.wav` Cabinet Impulse Response (`IR`) files (`16/24/32-bit PCM` or `32-bit IEEE float`, mono or stereo, e.g. `44.1 kHz` / `48 kHz` / `88.2 kHz` / `96 kHz`) — into the **root directory** of a FAT32-formatted **microSD card**, then insert the card into the onboard **MicroSD Card Slot** (back of the `ESP32-P4X-Function-EV-Board`, 4-bit SDMMC Slot 0 on `GPIO39..44` powered via `LDO_VO4`).
-2. Connect guitar / mono instrument source (3.5 mm TRS) to the **TRS input jack** on `M144`.
-3. Connect stereo headphones (3.5 mm stereo TRS plug) to the **TRRS headphone/headset jack** on `M144`.
-4. Connect the host computer via USB Type-C to the **USB Serial/JTAG** port (`/dev/ttyACM0`) and switch board power **ON**.
+1. Format a microSD card as **FAT32** and copy `.nam` / `.namb` amp captures and `.wav` cabinet impulse responses into the **root directory** (`/sdcard` on device), then insert the card into the onboard **MicroSD slot**.
+2. Connect a mono guitar / instrument cable (`3.5 mm` TRS) to the **TRS input jack** on `M144`.
+3. Connect stereo headphones (`3.5 mm` stereo TRS plug) to the **TRRS headphone jack** on `M144`.
+4. Connect the host PC to the **USB Serial/JTAG** Type-C port (`/dev/ttyACM0`) and switch board power **ON**.
 
-## Build, Flash, and Monitor
+---
+
+## Using ESP-NAM
+
+### Touchscreen Interface (`1024x600`)
+
+- **Header Bar**:
+  - **Top-Left `SD` Badge**: Displays mounted card capacity and root file count; tap to rescan `/sdcard`.
+  - **Top-Right Rate Pill & Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active engine (`NAM-P4 PIE` vs `NAM Core Float`), boot self-test status, `.p4cache` hit/calibration state, float-vs-PIE RMS error, active Cabinet IR taps and execution time, 3-band EQ gains, mean/peak block processing time against the `1.333 ms` budget, `CPU0`/`CPU1` load, block counters, free `L2MEM` / Hex PSRAM, and a **`Reset Stats`** button.
+- **24-Segment `IN` and `OUT` Peak Meters**: Left and right vertical LED bar meters (`-60.0` to `0.0 dBFS`) with live numeric dBFS readouts updated at `30 Hz`.
+- **Six Rotary Halo Knobs** (drag to adjust; **double-tap** any knob cap or label to reset to default; automatically saved to NVS after `400 ms` idle):
+  - **`Input`** (`-20.0` to `+20.0 dB`, `0.5 dB` steps, default `0.0 dB`): Pre-amp input drive.
+  - **`Threshold`** (`-80.0` to `-20.0 dB`, `0.5 dB` steps, default `-60.0 dB`): Pre-amp noise gate open threshold (`6 dB` close hysteresis, `30 ms` hold, `120 ms` exponential release).
+  - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0 dB`): `100 Hz` Low-Shelf (`-12.0` to `+12.0 dB`, `Q = 0.707`).
+  - **`Middle`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0 dB`): `800 Hz` Peaking (`-12.0` to `+12.0 dB`, `Q = 0.707`).
+  - **`Treble`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0 dB`): `3200 Hz` High-Shelf (`-12.0` to `+12.0 dB`, `Q = 0.707`).
+  - **`Output`** (`-20.0` to `+20.0 dB`, `0.5 dB` steps, default `0.0 dB`): Master output trim added to automatic `-18 dBFS` model loudness normalization.
+- **Mode & Bypass Row**:
+  - **`Noise Gate` Switch**: Enables/disables the input noise gate with live `OPEN` / `MUTED` / `OFF` indicator.
+  - **`EQ` Switch**: Enables/disables the post-cabinet 3-band `esp_ae_eq` tone stack (`ON` / `OFF`) with click-free biquad state reset.
+  - **`ACTIVE CHAIN` / `BYPASS: ON (DRY)` Button**: Toggles between dry digital I2S passthrough and the active `Gate -> NAM -> Cab IR -> EQ -> Output` chain. Automatically engages `ACTIVE CHAIN` when a model is loaded.
+- **`NAM` Model Selector Bar** (upper footer bar):
+  - **Folder Button / Model Name**: Opens a touch-scrollable `/sdcard` browser for `.nam` and `.namb` files with `Rescan`.
+  - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `/sdcard` captures or unload the active model (`nam/model` in NVS).
+  - **Right `P4 PIE 8ch` / `A2 3ch LITE` Pill**: On Tone3000 v0.7 `SlimmableContainer` captures, tap to switch live between 8-channel `NAM-P4 PIE` (`slim 1.0`, default) and 3-channel float `A2-Lite` (`slim 0.0`).
+- **`CAB` Impulse Response Selector Bar** (lower footer bar):
+  - **Folder Button / `Select IR...` Field**: Opens the touch-scrollable `/sdcard` browser for `.wav` cabinet IR files with `Rescan`.
+  - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `.wav` files or unload the active IR (`nam/ir` in NVS).
+  - **Right `TAPS` / `IR ON` (`IR MUTED`) Pill**: Shows active tap count (`<= 1,024` taps) and sample-rate conversion badge (e.g. `44k->48k` or `96k->48k`); tap to A/B mute or enable the cabinet IR without unloading it (`nam/ir_en` in NVS).
+
+### Supported Captures & Cabinet IRs
+
+- **Amp Captures (`.nam` and `.namb`)**:
+  - Standard `.nam` v0.5–v0.7 JSON files (`WaveNet`, `SlimmableContainer`, `LSTM`, `ConvNet`, `Linear`) and `.namb` binary files at `48 kHz`.
+  - Any 23-layer, 8-channel `A2-Full` `WaveNet` (`12,146` weights, standalone or inside a `SlimmableContainer`) is automatically accelerated on `NAM-P4 PIE`. On first load, the board calibrates per-layer scales against the float equations (`~4–5 s`) and saves `<model>.p4cache` (`608` bytes, CRC32-verified) on `/sdcard`. Original `.nam` files are never modified.
+  - If an amp capture already bakes in a speaker cabinet ("full-rig" capture), clear or mute the `CAB` bar (`X` or tap `IR ON` -> `IR MUTED`). Pair "amp-only" / DI captures with a `.wav` Cabinet IR.
+- **Cabinet Impulse Responses (`.wav`)**:
+  - Mono or stereo RIFF/WAVE in `16/24/32-bit PCM` or `32-bit IEEE float` (including `WAVE_FORMAT_EXTENSIBLE`).
+  - Stereo WAVs use channel 0 (`Left`) rather than summing `L + R`, avoiding dual-microphone phase comb filtering.
+  - Non-`48 kHz` files (`44.1 kHz`, `88.2 kHz`, `96 kHz`, etc.) are resampled on load via `esp_ae_rate_cvt` (`32-bit`, `complexity = 3`) with automatic polyphase group-delay stripping and tap-density gain compensation.
+  - The first `1,024` taps at `48 kHz` (`21.33 ms`, with a 64-tap raised-cosine fade-out when truncating longer files) are normalized across `120..3200 Hz` to `0 dB` passband unity so switching IRs preserves volume.
+
+### Serial Console (`nam>`)
+
+Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyACM0 monitor`):
+
+| Command | Arguments | Description |
+| --- | --- | --- |
+| `models` | — | Mount `/sdcard` and list sorted `.nam` and `.namb` captures with `[1..N]` indices and sizes. |
+| `model` | `[<file.nam\|index\|none>]` | Print active model telemetry, load by filename or `[1..N]` index, or pass `none` to unload. |
+| `irs` | — | Mount `/sdcard` and list sorted `.wav` Cabinet IR files with `[1..N]` indices and sizes. |
+| `ir` | `[<file.wav\|index\|on\|off\|none>]` | Print active IR summary, load by filename or index, A/B toggle `on`/`off`, or `none` to unload. |
+| `slim` | `[lite\|full\|0.0..1.0]` | Query or select `SlimmableContainer` submodel (`full` = `1.0` 8ch `NAM-P4 PIE`, `lite` = `0.0` 3ch float). |
+| `gain` | `[<dB>]` | Query or set pre-amp input gain (`-20.0` to `+20.0 dB`, saved in NVS). |
+| `outgain` | `[<dB>]` | Query or set post-EQ output trim (`-20.0` to `+20.0 dB`, saved in NVS). |
+| `gate` | `[<dB> [release_ms] \| on \| off]` | Query or configure input noise gate (`-80.0` to `-20.0 dB` open threshold, `20..500 ms` release). |
+| `eq` | `[<bass> <mid> <treble> \| flat \| on \| off]` | Query or set 3-band EQ dials (`0.0..10.0` -> `-12..+12 dB`, `5.0` = `0.0 dB` flat, saved in NVS). |
+| `bypass` | `[<0\|1>]` | `1` = dry CPU I2S copy; `0` = active `Gate -> NAM -> Cab IR -> EQ -> Output` chain. |
+| `hw_bypass` | `[<0\|1>]` | `1` = `ES8388` internal post-PGA analog mixer loopback; `0` = normal ADC/DAC DSP path. |
+| `sd` | — | Mount `/sdcard` on 4-bit SDMMC Slot 0 and print capacity, free space, and root files. |
+| `stats` | `[reset]` | Print (or reset) cycle counts, `process_ms`, `ir_ms`, `missed`, `io_errors`, latency, CPU%, peak dBFS, and active NAM/IR state. |
+
+---
+
+## Building and Flashing
+
+### Requirements
+
+- **ESP-IDF** `>= 5.5.3` (`v6.2-dev` tested) with the `riscv32-esp-elf` toolchain installed.
+- Submodules initialized (`third_party/NeuralAmpModelerCore` and `third_party/nam-binary-loader`):
+  ```bash
+  git submodule update --init --recursive
+  ```
+
+### Build, Flash, and Monitor
 
 ```bash
 cd /home/tambor/projects/esp-nam
-idf.py fullclean
 idf.py set-target esp32p4
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-Exit `idf.py monitor` with `Ctrl+]`.
+If `sdkconfig.defaults` was modified, run `idf.py fullclean` before `idf.py set-target esp32p4` so Kconfig defaults regenerate cleanly. Exit `idf.py monitor` with `Ctrl+]`.
 
-## ESP-NAM Touchscreen HMI (M7 — Complete)
+---
 
-- **Top-Right Settings Gear Modal**: Displays active DSP engine (`NAM-P4 PIE` vs `NAM Core Float`), boot `nam_p4_self_test()` and `cab_ir_self_test()` results, `.p4cache` status, measured float-vs-PIE `RMS Error` (`< 1e-3`), active Cabinet IR (`taps`, sample-rate conversion, `ir_ms`), 3-band EQ status (`ON`/`OFF` + `Bass`/`Mid`/`Treble` dials and dB gains), live `process_ms`, silicon cycles, `CPU0`/`CPU1` load, `NAM Played` / `Missed` / `IO Errors` counters, free internal SRAM / PSRAM, and a **`Reset Stats`** button.
-- **Left `IN` & Right `OUT` Peak Meters**: 24-segment vertical LED bar meters (`-60 dBFS` to `0 dBFS`) with live dBFS readout updated at 30 Hz.
-- **6 Rotary Arc Knobs** (double-tap any knob cap or label to reset to default, persisted in NVS):
-  - **`Input`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Pre-model input drive.
-  - **`Threshold`** (`-80.0` to `-20.0` dB, `0.5 dB` steps, default `-60.0` dB): Input noise gate open threshold (`6 dB` close hysteresis).
-  - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `100 Hz` Low-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
-  - **`Middle`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `800 Hz` Peaking (`-12.0` to `+12.0` dB, `Q = 0.707`).
-  - **`Treble`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0` dB): Post-Cab `3200 Hz` High-Shelf (`-12.0` to `+12.0` dB, `Q = 0.707`).
-  - **`Output`** (`-20.0` to `+20.0` dB, `0.5 dB` steps, default `0.0` dB): Post-EQ output trim added on top of automatic `-18 dBFS` loudness normalization.
-- **`Noise Gate` Switch & State Badge**: Enables/disables the pre-NAM envelope noise gate (`OPEN` / `MUTED` / `OFF`) and persists in NVS.
-- **`EQ` Switch & State Badge**: Enables/disables the 3-band tone stack (`esp_ae_eq`, `ON` / `OFF`) and persists in NVS.
-- **`ACTIVE CHAIN` / `BYPASS` Button**: Toggles between dry `I2S_NUM_0` passthrough (`BYPASS: ON`) and the live Gate + NAM + Cabinet IR + 3-Band EQ + Output Gain chain (`ACTIVE CHAIN`).
-- **NAM Model Selector Bar** (top footer row):
-  - **Folder Button / Filename Field**: Opens a touch-scrollable modal browser listing `/sdcard/*.nam` and `*.namb` files with `Rescan`.
-  - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active model (`nam/model` in NVS).
-  - **Right `P4 PIE 8ch` / `A2 3ch LITE` Toggle Button**: Switches `SlimmableContainer` v0.7.0 models between real-time 8-channel `NAM-P4 PIE` mode (`slim 1.0`, default) and 3-channel float mode (`slim 0.0`).
-- **Cabinet IR Selector Bar** (bottom footer row):
-  - **Folder Button / `Select IR...` Field**: Opens the touch-scrollable modal browser listing `/sdcard/*.wav` Cabinet IR files with `Rescan`.
-  - **`<` / `>` / `X` Buttons**: Step prev/next or unload the active `.wav` Cabinet IR (`nam/ir` in NVS).
-  - **Right `TAPS` / `IR ON` (`IR MUTED`) Button**: Displays active FIR tap count (`<= 1024` taps = `21.33 ms`) and sample-rate conversion status; tap to A/B toggle Cabinet IR `ON` <-> `MUTED` without unloading (`nam/ir_en` in NVS).
-- **`SD` Status Badge** (top-left): Shows mounted card capacity and root file count; tap to re-probe `/sdcard`.
+## Repository Layout
 
-## Serial Console (`nam>`)
+```text
+main/
+  main.cpp              Boot sequence, NVS + M144 + audio + SD + HMI + console startup
+  board_audio.{h,c}     J1 I2S_NUM_0 pin map, I2C_NUM_1 175 ns HW glitch filter, hw_bypass
+  audio_task.{h,cpp}    Dual-core real-time pipeline (Core 0 prio 19 + Core 1 prio 22), Gate, EQ, Trim
+  model_store.{h,cpp}   Async .nam/.namb loader, NAM-P4 PIE auto-dispatch, .p4cache I/O, NVS nam/model
+  ir_store.{h,cpp}      Async .wav Cabinet IR scanner/loader, self-test, NVS nam/ir
+  dsp_settings.{h,c}    Debounced (400 ms) NVS persistence for Gain, Gate, EQ, IR enable, Slim
+  sdcard.{h,c}          Mutex-guarded 4-bit SDMMC Slot 0 mount/unmount recovery + sd_worker
+  console.{h,cpp}       USB Serial/JTAG REPL commands and telemetry formatting
+  hmi/
+    display_init.{h,c}  EK79007 1024x600 MIPI-DSI + GT911 touch registration (DOUBLE_PARTIAL)
+    ui.{h,cpp}          ESP-NAM LVGL v9 interface, /sdcard modals, and Settings/Telemetry modal
+components/
+  nam/                  Compiles upstream NeuralAmpModelerCore (WHOLE_ARCHIVE ConfigParserRegistry)
+  namb/                 .namb binary loader + dual-core 3-channel A2EspS3Model<3> in SRAM/IRAM
+  nam_amp/              Sole caller of virtual nam::DSP::process, prewarm, and -18 dBFS normalization
+  nam_p4/               ESP32-P4 128-bit RISC-V PIE (Xesppie) A2-Full engine, calibrator, p4_a2_kernels.S
+  cab_ir/               .wav loader, esp_ae_rate_cvt resampler, passband normalizer, 1024-tap float FIR
+  tone_eq/              3-band post-cabinet biquad equalizer wrapping esp_ae_eq (Q27 32-bit headroom)
+  es8388_audio/         Board-agnostic ES8388 + full-duplex I2S driver, 5 mA pad damping, sleeve cancellation
+  audio_module/         M5Stack Module Audio STM32G030F6P6 (0x33) mic bias and jack control
+third_party/
+  NeuralAmpModelerCore/ Upstream MIT C++ DSP library (WaveNet, LSTM, ConvNet, Linear, WAV/JSON parsers)
+  nam-binary-loader/    Upstream MIT .namb binary model format loader
+ARCHITECTURE.md         Signal chain, dual-core pipeline, PIE kernels, memory map, and benchmarks
+JOURNAL.md               chronological engineering log of hardware and firmware root-cause fixes
+```
 
-- `models`: Mount `/sdcard` and list sorted `.nam` and `.namb` files with `[1..N]` indices and file sizes.
-- `model` / `model <file.nam|index|none>`: Query active model metadata (`engine`, `p4cache`, `rms_error`), load a `.nam`/`.namb` model live (auto-calibrating and writing `/sdcard/<file>.p4cache` on first 8-channel A2-Full load), or pass `none` to unload.
-- `irs`: Mount `/sdcard` and list sorted `.wav` Cabinet IR files with `[1..N]` indices and file sizes.
-- `ir` / `ir <file.wav|index|on|off|none>`: Query active Cabinet IR metadata (`taps`, `wav_sr`, `esp_ae_rate_cvt` resampling, `passband_norm`), load a `.wav` IR from `/sdcard`, toggle `on`/`off`, or pass `none` to unload (`nam/ir` in NVS).
-- `slim` / `slim <lite|full|0.0..1.0>`: Query or switch `SlimmableContainer` submodel size (`full` = `1.0` 8ch `NAM-P4 PIE`, `lite` = `0.0` 3ch float), persisted in NVS.
-- `gain` / `gain <dB>`: Query or set input gain (`-20.0` to `20.0` dB, persisted in NVS).
-- `outgain` / `outgain <dB>`: Query or set user output trim (`-20.0` to `20.0` dB added to loudness normalization, persisted in NVS).
-- `gate` / `gate <dB> [release_ms]` / `gate on` / `gate off`: Query or configure the input noise gate (`-80.0` to `-20.0` dB threshold, `6` dB hysteresis, `30` ms hold, `20` to `500` ms release, persisted in NVS).
-- `eq` / `eq <bass> <mid> <treble>` / `eq flat` / `eq on` / `eq off`: Query or configure the 3-band EQ (`0.0` to `10.0` dials -> `-12.0` to `+12.0` dB at `100 Hz` / `800 Hz` / `3200 Hz`, `5.0` = `0.0` dB flat, persisted in NVS).
-- `bypass` / `bypass <0|1>`: Query or set CPU digital I2S passthrough (`1` = dry copy; `0` = active Gate + NAM + Cab IR + EQ + Gain chain).
-- `hw_bypass` / `hw_bypass <0|1>`: Query or set `ES8388` internal post-PGA analog mixer loopback.
-- `sd`: Mount microSD card at `/sdcard` and print capacity, free space, and root directory files.
-- `stats` / `stats reset`: Print (or reset) cycle counters, `process_ms`, `nam_played`, `missed`, latency, CPU load, `in_peak_db` / `out_peak_db`, gain/gate/bypass state, and active model metadata.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, dual-core scheduling model, `Xesppie` kernel equations, `.p4cache` binary specification, memory map, and silicon benchmarks.
+
+## Sharp Edges
+
+- **HP `L2MEM` vs LP `RTCRAM` on ESP32-P4**: `MALLOC_CAP_INTERNAL` includes `31 KiB` of LP `RTCRAM` (`0x50108xxx`) and `7 KiB` of `SPM` (`0x30100xxx`), which cannot service 128-bit HP PIE vector loads (`esp.vld.128.ip`) and cannot be used by `SDMMC` DMA. Hot DSP buffers must request `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT` while preserving at least `24 KiB` of free DMA-capable `L2MEM` for `/sdcard` transfers.
+- **External DuPont `MCLK` -> `I2C` Crosstalk**: On `ES8388` (QFN-28), Pin 1 (`MCLK`, `12.288 MHz`) sits immediately adjacent to Pin 28 (`SDA`) and Pin 27 (`SCL`). Keep `SDA`/`SCL` jumpers physically separated from `MCLK`, and keep `board_audio_init_i2c()`'s `175 ns` hardware glitch filter and `GPIO_DRIVE_CAP_0` (`5 mA`) pad termination intact.
+
+## License & Third-Party Notices
+
+- `third_party/NeuralAmpModelerCore` — MIT License (Steven Atkinson and contributors).
+- `third_party/nam-binary-loader` — MIT License (TONE3000).
+- Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp_lvgl_adapter`, `lvgl`) retain their respective Apache-2.0 / MIT licenses.
