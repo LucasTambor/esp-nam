@@ -26,9 +26,18 @@ static dsp_settings_t s_cur = {
     .eq_mid = 5.0f,
     .eq_treble = 5.0f,
     .ir_enabled = 1,
+    .in_route = 0,
+    .out_route = 0,
+    .usb_in_ch = 1,
+    .usb_out_vol = 85,
 };
 
 static float clampf_range(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int clampi_range(int v, int lo, int hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -63,6 +72,10 @@ static void flush_worker(void *arg)
         (void)nvs_set_i32(h, "eq_mid_t", (int32_t)lroundf(snap.eq_mid * 10.0f));
         (void)nvs_set_i32(h, "eq_treb_t", (int32_t)lroundf(snap.eq_treble * 10.0f));
         (void)nvs_set_u8(h, "ir_en", snap.ir_enabled ? 1u : 0u);
+        (void)nvs_set_u8(h, "in_route", snap.in_route ? 1u : 0u);
+        (void)nvs_set_u8(h, "out_route", snap.out_route ? 1u : 0u);
+        (void)nvs_set_u8(h, "usb_in_ch", (uint8_t)clampi_range(snap.usb_in_ch, 1, 2));
+        (void)nvs_set_u8(h, "usb_vol", (uint8_t)clampi_range(snap.usb_out_vol, 0, 100));
         (void)nvs_commit(h);
         nvs_close(h);
     }
@@ -110,6 +123,18 @@ void dsp_settings_init(dsp_settings_t *out_initial)
         }
         if (nvs_get_u8(h, "ir_en", &v8) == ESP_OK) {
             s_cur.ir_enabled = v8 ? 1 : 0;
+        }
+        if (nvs_get_u8(h, "in_route", &v8) == ESP_OK) {
+            s_cur.in_route = v8 ? 1 : 0;
+        }
+        if (nvs_get_u8(h, "out_route", &v8) == ESP_OK) {
+            s_cur.out_route = v8 ? 1 : 0;
+        }
+        if (nvs_get_u8(h, "usb_in_ch", &v8) == ESP_OK && (v8 == 1 || v8 == 2)) {
+            s_cur.usb_in_ch = (int)v8;
+        }
+        if (nvs_get_u8(h, "usb_vol", &v8) == ESP_OK && v8 <= 100) {
+            s_cur.usb_out_vol = (int)v8;
         }
         nvs_close(h);
     }
@@ -197,6 +222,40 @@ void dsp_settings_UpdateIrEnabled(int enabled)
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cur.ir_enabled = enabled ? 1 : 0;
+    xSemaphoreGive(s_lock);
+    notify_flush();
+}
+
+void dsp_settings_UpdateRoutes(int in_route, int out_route)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cur.in_route = in_route ? 1 : 0;
+    s_cur.out_route = out_route ? 1 : 0;
+    xSemaphoreGive(s_lock);
+    notify_flush();
+}
+
+void dsp_settings_UpdateUsbChannel(int ch_1_based)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cur.usb_in_ch = clampi_range(ch_1_based, 1, 2);
+    xSemaphoreGive(s_lock);
+    notify_flush();
+}
+
+void dsp_settings_UpdateUsbVolume(int vol_0_100)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cur.usb_out_vol = clampi_range(vol_0_100, 0, 100);
     xSemaphoreGive(s_lock);
     notify_flush();
 }

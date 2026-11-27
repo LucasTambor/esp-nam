@@ -248,6 +248,102 @@ static int cmd_eq(int argc, char **argv)
     return 1;
 }
 
+static const char *route_name(int route)
+{
+    return route == AUDIO_ROUTE_USB ? "usb" : "i2s";
+}
+
+static void print_audio_status(void)
+{
+    audio_task_stats stats = {};
+    audio_task_copy_stats(&stats);
+    printf("i2s_codec %s\n", stats.i2s_available ? "online (ES8388 @ 0x10)" : "offline (fallback to usb)");
+    printf("in_route  pref=%s active=%s%s\n", route_name(stats.in_route_pref), route_name(stats.in_route_active),
+           (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
+    printf("out_route pref=%s active=%s%s\n", route_name(stats.out_route_pref), route_name(stats.out_route_active),
+           (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S) ? " (fallback)" : "");
+    printf("usb_rx    disconnected (ch=%d)\n", stats.usb_in_ch);
+    printf("usb_tx    disconnected (vol=%d%%)\n", stats.usb_out_vol);
+}
+
+static int parse_route_arg(const char *arg, int *out_route)
+{
+    if (strcasecmp(arg, "i2s") == 0) {
+        *out_route = AUDIO_ROUTE_I2S;
+        return 0;
+    }
+    if (strcasecmp(arg, "usb") == 0) {
+        *out_route = AUDIO_ROUTE_USB;
+        return 0;
+    }
+    return -1;
+}
+
+static int cmd_audio(int argc, char **argv)
+{
+    if (argc == 1) {
+        print_audio_status();
+        return 0;
+    }
+    audio_task_stats stats = {};
+    audio_task_copy_stats(&stats);
+
+    if (argc == 3 && strcasecmp(argv[1], "in") == 0) {
+        int r = 0;
+        if (parse_route_arg(argv[2], &r) != 0) {
+            printf("audio in <i2s|usb>\n");
+            return 1;
+        }
+        audio_task_set_input_route(r);
+        dsp_settings_UpdateRoutes(r, stats.out_route_pref);
+        audio_task_copy_stats(&stats);
+        printf("in_route pref=%s active=%s%s\n", route_name(stats.in_route_pref), route_name(stats.in_route_active),
+               (!stats.i2s_available && stats.in_route_pref == AUDIO_ROUTE_I2S) ? " (ES8388 offline, fallback to usb)"
+                                                                                 : "");
+        return 0;
+    }
+    if (argc == 3 && strcasecmp(argv[1], "out") == 0) {
+        int r = 0;
+        if (parse_route_arg(argv[2], &r) != 0) {
+            printf("audio out <i2s|usb>\n");
+            return 1;
+        }
+        audio_task_set_output_route(r);
+        dsp_settings_UpdateRoutes(stats.in_route_pref, r);
+        audio_task_copy_stats(&stats);
+        printf("out_route pref=%s active=%s%s\n", route_name(stats.out_route_pref), route_name(stats.out_route_active),
+               (!stats.i2s_available && stats.out_route_pref == AUDIO_ROUTE_I2S) ? " (ES8388 offline, fallback to usb)"
+                                                                                 : "");
+        return 0;
+    }
+    if (argc == 3 && strcasecmp(argv[1], "ch") == 0) {
+        char *end = nullptr;
+        const long ch = strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end != '\0' || (ch != 1 && ch != 2)) {
+            printf("audio ch <1|2>\n");
+            return 1;
+        }
+        audio_task_set_usb_input_channel(static_cast<int>(ch));
+        dsp_settings_UpdateUsbChannel(static_cast<int>(ch));
+        printf("usb_in_ch %ld\n", ch);
+        return 0;
+    }
+    if (argc == 3 && strcasecmp(argv[1], "vol") == 0) {
+        char *end = nullptr;
+        const long vol = strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end != '\0' || vol < 0 || vol > 100) {
+            printf("audio vol <0..100>\n");
+            return 1;
+        }
+        audio_task_set_usb_output_volume(static_cast<int>(vol));
+        dsp_settings_UpdateUsbVolume(static_cast<int>(vol));
+        printf("usb_out_vol %ld%%\n", vol);
+        return 0;
+    }
+    printf("audio [in <i2s|usb> | out <i2s|usb> | ch <1|2> | vol <0..100>]\n");
+    return 1;
+}
+
 static int cmd_stats(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "reset") == 0) {
@@ -261,10 +357,12 @@ static int cmd_stats(int argc, char **argv)
     const double process_ms =
         (stats.cycles_mean == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.cycles_mean) * 1000.0) / cpu_hz;
     const double block_ms = (1000.0 * BOARD_AUDIO_BLOCK_FRAMES) / BOARD_AUDIO_SAMPLE_RATE_HZ;
-    const double i2s_latency_ms = BOARD_AUDIO_DMA_DESC * block_ms;
+    const bool using_i2s = stats.i2s_available != 0 &&
+                           (stats.in_route_active == AUDIO_ROUTE_I2S || stats.out_route_active == AUDIO_ROUTE_I2S);
+    const double i2s_latency_ms = using_i2s ? (BOARD_AUDIO_DMA_DESC * block_ms) : 0.0;
     constexpr double kCodecGroupDelayMs = 0.60;
     /* Stage B completes synchronously inside the same 64-frame read->write period. */
-    const double total_latency_ms = i2s_latency_ms + kCodecGroupDelayMs;
+    const double total_latency_ms = using_i2s ? (i2s_latency_ms + kCodecGroupDelayMs) : block_ms;
     const double stage_a_ms =
         (stats.stage_a_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.stage_a_cycles) * 1000.0) / cpu_hz;
     const double stage_b_ms =
@@ -308,6 +406,11 @@ static int cmd_stats(int argc, char **argv)
     printf("ir_enabled %d\n", stats.ir_enabled);
     printf("bypass %d\n", stats.bypass);
     printf("hw_bypass %d\n", board_audio_get_hw_bypass() ? 1 : 0);
+    printf("i2s_available %d\n", stats.i2s_available);
+    printf("in_route %s (pref %s)\n", route_name(stats.in_route_active), route_name(stats.in_route_pref));
+    printf("out_route %s (pref %s)\n", route_name(stats.out_route_active), route_name(stats.out_route_pref));
+    printf("usb_in_ch %d\n", stats.usb_in_ch);
+    printf("usb_out_vol %d\n", stats.usb_out_vol);
     printf("output_nam %d\n", stats.output_nam);
     printf("output_ir %d\n", stats.output_ir);
 
@@ -531,6 +634,16 @@ void console_start(void)
         .func_w_context = nullptr,
         .context = nullptr,
     };
+    const esp_console_cmd_t audio = {
+        .command = "audio",
+        .help = "Query or set dynamic I2S/USB audio routing, USB input channel (1/2), or USB volume (0..100)",
+        .hint = "[in <i2s|usb> | out <i2s|usb> | ch <1|2> | vol <0..100>]",
+        .func = cmd_audio,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&audio));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&outgain));
     ESP_ERROR_CHECK(esp_console_cmd_register(&gate));

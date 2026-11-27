@@ -70,23 +70,19 @@ static inline int16_t clamp_i16_fpu(float sample)
     return static_cast<int16_t>(scaled);
 }
 
-IRAM_ATTR int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mono_out, int frames,
-                                  float input_gain_lin, float norm_gain_lin, uint32_t *cycles)
+IRAM_ATTR int nam_amp_process_mono_f32(nam::DSP &dsp, const float *mono_in, float *mono_out, int frames,
+                                       float input_gain_lin, float norm_gain_lin, uint32_t *cycles)
 {
-    if (input == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
+    if (mono_in == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
         return -1;
     }
 
     alignas(16) NAM_SAMPLE in_block[64] = {};
     alignas(16) NAM_SAMPLE out_block[64] = {};
-    alignas(16) float scaled[64];
 
-    for (int i = 0; i < frames; i++) {
-        scaled[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
-    }
-    if (dsps_mulc_f32(scaled, in_block, frames, input_gain_lin, 1, 1) != 0) {
+    if (dsps_mulc_f32(mono_in, in_block, frames, input_gain_lin, 1, 1) != 0) {
         for (int i = 0; i < frames; i++) {
-            in_block[i] = scaled[i] * input_gain_lin;
+            in_block[i] = mono_in[i] * input_gain_lin;
         }
     }
 
@@ -103,6 +99,20 @@ IRAM_ATTR int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mo
         }
     }
     return 0;
+}
+
+IRAM_ATTR int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mono_out, int frames,
+                                  float input_gain_lin, float norm_gain_lin, uint32_t *cycles)
+{
+    if (input == nullptr || mono_out == nullptr || cycles == nullptr || frames <= 0 || frames > 64) {
+        return -1;
+    }
+
+    alignas(16) float scaled[64];
+    for (int i = 0; i < frames; i++) {
+        scaled[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
+    }
+    return nam_amp_process_mono_f32(dsp, scaled, mono_out, frames, input_gain_lin, norm_gain_lin, cycles);
 }
 
 IRAM_ATTR int nam_amp_process(nam::DSP &dsp, const int16_t *input, int16_t *output, int frames, float input_gain_lin,

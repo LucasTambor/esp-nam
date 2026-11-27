@@ -13,6 +13,11 @@ float nam_amp_db_to_linear(float db);
 /* Reset DSP buffers and cooperatively prewarm in block_frames chunks outside real-time audio. */
 void nam_amp_prepare(nam::DSP &dsp, double sample_rate_hz, int block_frames, void (*yield_fn)(void));
 
+/* One normalized float32 mono block -> normalized float32 mono block (post-DSP, pre-EQ/IR/trim).
+ * Preserves full >16-bit (24/32-bit USB) input dynamic range without int16 re-quantization. */
+int nam_amp_process_mono_f32(nam::DSP &dsp, const float *mono_in, float *mono_out, int frames, float input_gain_lin,
+                             float norm_gain_lin, uint32_t *cycles);
+
 /* One stereo int16 block -> normalized float mono block (post-DSP, pre-EQ/IR/trim). */
 int nam_amp_process_f32(nam::DSP &dsp, const int16_t *input, float *mono_out, int frames, float input_gain_lin,
                         float norm_gain_lin, uint32_t *cycles);

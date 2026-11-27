@@ -38,6 +38,13 @@ struct audio_task_stats {
     int output_nam;
     int cpu0_busy_pct;
     int cpu1_busy_pct;
+    int i2s_available;
+    int in_route_pref;
+    int out_route_pref;
+    int in_route_active;
+    int out_route_active;
+    int usb_in_ch;
+    int usb_out_vol;
 };
 
 void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_norm_db);
@@ -50,6 +57,11 @@ void audio_task_set_gate(int enabled, float threshold_db, float release_ms);
 void audio_task_set_eq(int enabled, float bass_0_10, float mid_0_10, float treble_0_10);
 /* Enable or bypass the loaded Cabinet IR without unloading it. */
 void audio_task_set_ir_enabled(int enabled);
+/* Dynamic audio I/O routing (AUDIO_ROUTE_I2S = 0, AUDIO_ROUTE_USB = 1). */
+void audio_task_set_input_route(int route);
+void audio_task_set_output_route(int route);
+void audio_task_set_usb_input_channel(int ch_1_based);
+void audio_task_set_usb_output_volume(int vol_0_100);
 void audio_task_reset_perf_stats(void);
 void audio_task_copy_stats(audio_task_stats *out);
 

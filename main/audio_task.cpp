@@ -32,8 +32,14 @@ static esp_codec_dev_handle_t s_dev = nullptr;
 static nam::DSP *s_dsp = nullptr;
 static TaskHandle_t s_stage_b_task = nullptr;
 static TaskHandle_t s_audio_task = nullptr;
+static esp_timer_handle_t s_pacer_timer = nullptr;
 static uint32_t s_budget = 0;
 static uint32_t s_wait_budget = 0;
+
+static std::atomic<uint32_t> s_in_route_pref{AUDIO_ROUTE_I2S};
+static std::atomic<uint32_t> s_out_route_pref{AUDIO_ROUTE_I2S};
+static std::atomic<int> s_usb_in_ch{1};
+static std::atomic<int> s_usb_out_vol{85};
 
 static std::atomic<uint32_t> s_gain_bits{0x3f800000u}; /* 1.0f */
 static std::atomic<uint32_t> s_gain_db_bits{0};
@@ -99,8 +105,8 @@ static std::atomic<uint32_t> s_stage_b_done{0};
 static std::atomic<uint32_t> s_fallback_job{0};
 
 static float s_stage_in[kFrames];
+alignas(16) static float s_job_in_f32[kFrames];
 alignas(16) static float s_job_out_f32[kFrames];
-static int16_t s_job_in[kSamples];
 
 static float bits_to_float(uint32_t bits)
 {
@@ -134,17 +140,31 @@ static float linear_to_dbfs(float peak)
     return db < -100.0f ? -100.0f : (db > 0.0f ? 0.0f : db);
 }
 
-static float block_left_peak(const int16_t *pcm)
+static float block_mono_peak_f32(const float *mono, bool clamp_unit)
 {
-    int32_t max_abs = 0;
+    float max_abs = 0.0f;
     for (int i = 0; i < kFrames; i++) {
-        const int32_t s = pcm[i * 2];
-        const int32_t a = s < 0 ? -s : s;
+        const float a = fabsf(mono[i]);
         if (a > max_abs) {
             max_abs = a;
         }
     }
-    return static_cast<float>(max_abs) * (1.0f / 32768.0f);
+    if (clamp_unit && max_abs > 1.0f) {
+        max_abs = 1.0f;
+    }
+    return max_abs;
+}
+
+IRAM_ATTR static void pacer_timer_isr(void *arg)
+{
+    (void)arg;
+    BaseType_t hp_woken = pdFALSE;
+    if (s_audio_task != nullptr) {
+        vTaskNotifyGiveFromISR(s_audio_task, &hp_woken);
+    }
+    if (hp_woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
 }
 
 static int busy_pct(uint32_t idle_now, uint32_t idle_origin, uint64_t wall_now)
@@ -390,7 +410,29 @@ void audio_task_set_ir_enabled(int enabled)
     s_ir_enabled.store(enabled ? 1u : 0u, std::memory_order_relaxed);
 }
 
-static void apply_post_eq_and_trim(float *mono, int16_t *out_pcm)
+void audio_task_set_input_route(int route)
+{
+    s_in_route_pref.store(route == AUDIO_ROUTE_USB ? AUDIO_ROUTE_USB : AUDIO_ROUTE_I2S, std::memory_order_relaxed);
+}
+
+void audio_task_set_output_route(int route)
+{
+    s_out_route_pref.store(route == AUDIO_ROUTE_USB ? AUDIO_ROUTE_USB : AUDIO_ROUTE_I2S, std::memory_order_relaxed);
+}
+
+void audio_task_set_usb_input_channel(int ch_1_based)
+{
+    const int ch = ch_1_based == 2 ? 2 : 1;
+    s_usb_in_ch.store(ch, std::memory_order_relaxed);
+}
+
+void audio_task_set_usb_output_volume(int vol_0_100)
+{
+    const int vol = vol_0_100 < 0 ? 0 : (vol_0_100 > 100 ? 100 : vol_0_100);
+    s_usb_out_vol.store(vol, std::memory_order_relaxed);
+}
+
+static void apply_post_eq_and_trim_f32(float *mono)
 {
     const bool eq_on = s_eq_enabled.load(std::memory_order_relaxed) != 0;
     if (s_tone_eq != nullptr) {
@@ -414,7 +456,6 @@ static void apply_post_eq_and_trim(float *mono, int16_t *out_pcm)
     for (int i = 0; i < kFrames; i++) {
         mono[i] *= trim_lin;
     }
-    pack_mono(mono, out_pcm);
 }
 
 void audio_task_reset_perf_stats(void)
@@ -469,6 +510,17 @@ void audio_task_copy_stats(audio_task_stats *out)
         busy_pct(static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(0)), s_idle0_origin, wall);
     out->cpu1_busy_pct =
         busy_pct(static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(1)), s_idle1_origin, wall);
+
+    const bool i2s_hw = (s_dev != nullptr);
+    const int in_pref = static_cast<int>(s_in_route_pref.load(std::memory_order_relaxed));
+    const int out_pref = static_cast<int>(s_out_route_pref.load(std::memory_order_relaxed));
+    out->i2s_available = i2s_hw ? 1 : 0;
+    out->in_route_pref = in_pref;
+    out->out_route_pref = out_pref;
+    out->in_route_active = i2s_hw ? in_pref : AUDIO_ROUTE_USB;
+    out->out_route_active = i2s_hw ? out_pref : AUDIO_ROUTE_USB;
+    out->usb_in_ch = s_usb_in_ch.load(std::memory_order_relaxed);
+    out->usb_out_vol = s_usb_out_vol.load(std::memory_order_relaxed);
 }
 
 static void stage_b_task(void *arg)
@@ -492,8 +544,8 @@ static void stage_b_task(void *arg)
             const bool ir_on = (ir != nullptr) && (s_ir_enabled.load(std::memory_order_relaxed) != 0);
             uint32_t cycles = 0;
             if (dsp != nullptr) {
-                const int rc = nam_amp_process_f32(
-                    *dsp, s_job_in, s_job_out_f32, kFrames, bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
+                const int rc = nam_amp_process_mono_f32(
+                    *dsp, s_job_in_f32, s_job_out_f32, kFrames, bits_to_float(s_gain_bits.load(std::memory_order_relaxed)),
                     bits_to_float(s_model_norm_lin_bits.load(std::memory_order_relaxed)), &cycles);
                 if (rc != 0) {
                     s_io_errors.fetch_add(1, std::memory_order_relaxed);
@@ -537,8 +589,15 @@ static void stage_b_task(void *arg)
 static void audio_task(void *arg)
 {
     (void)arg;
-    int16_t input[kSamples];
-    int16_t output[kSamples];
+    int16_t input[kSamples] = {};
+    int16_t output[kSamples] = {};
+    alignas(16) float mono_in[kFrames] = {};
+    alignas(16) float mono_out[kFrames] = {};
+
+    bool prev_use_i2s = (s_dev != nullptr);
+    uint64_t pacer_next_us = 0;
+    uint8_t pacer_mod3 = 0;
+    int i2s_reenter_warmup = 0;
 
     s_idle0_origin = static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(0));
     s_idle1_origin = static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(1));
@@ -546,10 +605,58 @@ static void audio_task(void *arg)
     s_origin_ready.store(1, std::memory_order_release);
 
     while (true) {
-        if (esp_codec_dev_read(s_dev, input, sizeof(input)) != ESP_CODEC_DEV_OK) {
-            s_io_errors.fetch_add(1, std::memory_order_relaxed);
-            vTaskDelay(1);
-            continue;
+        const bool i2s_hw = (s_dev != nullptr);
+        const int in_pref = static_cast<int>(s_in_route_pref.load(std::memory_order_relaxed));
+        const int out_pref = static_cast<int>(s_out_route_pref.load(std::memory_order_relaxed));
+        const int eff_in = i2s_hw ? in_pref : AUDIO_ROUTE_USB;
+        const int eff_out = i2s_hw ? out_pref : AUDIO_ROUTE_USB;
+        const bool use_i2s = i2s_hw && (eff_in == AUDIO_ROUTE_I2S || eff_out == AUDIO_ROUTE_I2S);
+
+        if (use_i2s) {
+            if (!prev_use_i2s) {
+                if (s_pacer_timer != nullptr) {
+                    (void)esp_timer_stop(s_pacer_timer);
+                }
+                (void)ulTaskNotifyTake(pdTRUE, 0);
+                i2s_reenter_warmup = BOARD_AUDIO_DMA_DESC;
+                prev_use_i2s = true;
+            }
+            if (esp_codec_dev_read(s_dev, input, sizeof(input)) != ESP_CODEC_DEV_OK) {
+                s_io_errors.fetch_add(1, std::memory_order_relaxed);
+                vTaskDelay(1);
+                continue;
+            }
+            if (i2s_reenter_warmup > 0) {
+                --i2s_reenter_warmup;
+                memset(input, 0, sizeof(input));
+            }
+        } else {
+            /* 1333 + 1333 + 1334 = 4000 us per 192 frames = exact 48,000.000 Hz when I2S is inactive/absent. */
+            const uint64_t step_us = (pacer_mod3 == 2u) ? 1334ULL : 1333ULL;
+            pacer_mod3 = (pacer_mod3 == 2u) ? 0u : static_cast<uint8_t>(pacer_mod3 + 1u);
+            const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
+            if (prev_use_i2s || pacer_next_us == 0 || now_us >= (pacer_next_us + 4000ULL)) {
+                pacer_next_us = now_us + step_us;
+            } else {
+                pacer_next_us += step_us;
+            }
+            prev_use_i2s = false;
+            if (now_us < pacer_next_us) {
+                if (s_pacer_timer != nullptr && esp_timer_start_once(s_pacer_timer, pacer_next_us - now_us) == ESP_OK) {
+                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
+                } else {
+                    vTaskDelay(1);
+                }
+            }
+        }
+
+        if (eff_in == AUDIO_ROUTE_I2S) {
+            for (int i = 0; i < kFrames; i++) {
+                mono_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
+            }
+        } else {
+            /* USB RX ring reader plugs here in Milestone 3; silent until USB stream active. */
+            memset(mono_in, 0, sizeof(mono_in));
         }
 
         const bool bypass = s_bypass.load(std::memory_order_relaxed) != 0;
@@ -562,10 +669,8 @@ static void audio_task(void *arg)
             s_stage_a_busy.store(1, std::memory_order_release);
             const uint32_t a_start = esp_cpu_get_cycle_count();
             const bool gated = s_gate_enabled.load(std::memory_order_relaxed) != 0;
+            memcpy(s_stage_in, mono_in, sizeof(s_stage_in));
             if (gated) {
-                for (int i = 0; i < kFrames; i++) {
-                    s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
-                }
                 gate_apply(s_stage_in, kFrames);
             } else {
                 s_gate_is_open.store(1, std::memory_order_relaxed);
@@ -573,22 +678,17 @@ static void audio_task(void *arg)
             const uint32_t a_cycles = esp_cpu_get_cycle_count() - a_start;
             s_stage_a_mean.store(a_cycles, std::memory_order_relaxed);
 
-            /* Submit to Stage B only if Core 1 is idle; never stall Core 0 past the I2S period. */
+            /* Submit to Stage B only if Core 1 is idle; never stall Core 0 past the block period. */
             if (s_stage_b_busy.load(std::memory_order_acquire) == 0) {
-                if (gated) {
-                    pack_mono(s_stage_in, s_job_in);
-                } else {
-                    memcpy(s_job_in, input, sizeof(input));
-                }
+                memcpy(s_job_in_f32, s_stage_in, sizeof(s_job_in_f32));
                 s_stage_b_done.store(0, std::memory_order_relaxed);
                 s_fallback_job.store(1, std::memory_order_release);
                 s_stage_b_busy.store(1, std::memory_order_release);
                 xTaskNotifyGive(s_stage_b_task);
 
                 if (wait_stage_b_and_help(s_wait_budget)) {
-                    float post_buf[kFrames];
-                    memcpy(post_buf, s_job_out_f32, sizeof(post_buf));
-                    apply_post_eq_and_trim(post_buf, output);
+                    memcpy(mono_out, s_job_out_f32, sizeof(mono_out));
+                    apply_post_eq_and_trim_f32(mono_out);
                     nam_ready = true;
                     ir_ready = (s_cab_ir != nullptr) && (s_ir_enabled.load(std::memory_order_relaxed) != 0);
                     s_nam_played.fetch_add(1, std::memory_order_relaxed);
@@ -596,11 +696,11 @@ static void audio_task(void *arg)
                     if (gated) {
                         const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
                         for (int i = 0; i < kFrames; i++) {
-                            s_stage_in[i] *= in_gain;
+                            mono_out[i] = s_stage_in[i] * in_gain;
                         }
-                        apply_post_eq_and_trim(s_stage_in, output);
+                        apply_post_eq_and_trim_f32(mono_out);
                     } else {
-                        copy_left_to_dual_mono(input, output);
+                        memcpy(mono_out, mono_in, sizeof(mono_out));
                     }
                     s_missed.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -608,25 +708,19 @@ static void audio_task(void *arg)
                 if (gated) {
                     const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
                     for (int i = 0; i < kFrames; i++) {
-                        s_stage_in[i] *= in_gain;
+                        mono_out[i] = s_stage_in[i] * in_gain;
                     }
-                    apply_post_eq_and_trim(s_stage_in, output);
+                    apply_post_eq_and_trim_f32(mono_out);
                 } else {
-                    copy_left_to_dual_mono(input, output);
+                    memcpy(mono_out, mono_in, sizeof(mono_out));
                 }
                 s_missed.fetch_add(1, std::memory_order_relaxed);
-            }
-
-            if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
-                s_io_errors.fetch_add(1, std::memory_order_relaxed);
             }
             s_stage_a_busy.store(0, std::memory_order_release);
         } else if (!bypass && !held) {
             s_stage_a_busy.store(1, std::memory_order_release);
             const float in_gain = bits_to_float(s_gain_bits.load(std::memory_order_relaxed));
-            for (int i = 0; i < kFrames; i++) {
-                s_stage_in[i] = static_cast<float>(input[i * 2]) * (1.0f / 32768.0f);
-            }
+            memcpy(s_stage_in, mono_in, sizeof(s_stage_in));
             if (s_gate_enabled.load(std::memory_order_relaxed) != 0) {
                 gate_apply(s_stage_in, kFrames);
             } else {
@@ -650,24 +744,38 @@ static void audio_task(void *arg)
                 s_ir_cycles_mean.store(0, std::memory_order_relaxed);
             }
             s_prev_ir_active = ir_on;
-            apply_post_eq_and_trim(s_stage_in, output);
-            if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
-                s_io_errors.fetch_add(1, std::memory_order_relaxed);
-            }
+            memcpy(mono_out, s_stage_in, sizeof(mono_out));
+            apply_post_eq_and_trim_f32(mono_out);
             s_stage_a_busy.store(0, std::memory_order_release);
         } else {
             s_prev_eq_active = false;
             s_prev_ir_active = false;
             s_gate_is_open.store(1, std::memory_order_relaxed);
-            copy_left_to_dual_mono(input, output);
+            memcpy(mono_out, mono_in, sizeof(mono_out));
+        }
+
+        if (eff_out == AUDIO_ROUTE_I2S) {
+            if ((bypass || held) && eff_in == AUDIO_ROUTE_I2S) {
+                copy_left_to_dual_mono(input, output);
+            } else {
+                pack_mono(mono_out, output);
+            }
             if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
                 s_io_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            /* USB TX ring writer plugs here in Milestone 3. Mute ES8388 DAC if I2S RX is pacing the loop. */
+            if (use_i2s) {
+                memset(output, 0, sizeof(output));
+                if (esp_codec_dev_write(s_dev, output, sizeof(output)) != ESP_CODEC_DEV_OK) {
+                    s_io_errors.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
 
         constexpr float kPeakDecay = 0.982f;
-        const float in_blk = block_left_peak(input);
-        const float out_blk = block_left_peak(output);
+        const float in_blk = block_mono_peak_f32(mono_in, false);
+        const float out_blk = block_mono_peak_f32(mono_out, true);
         const float in_decayed = s_in_peak_env * kPeakDecay;
         const float out_decayed = s_out_peak_env * kPeakDecay;
         s_in_peak_env = in_blk > in_decayed ? in_blk : in_decayed;
@@ -720,6 +828,18 @@ void audio_task_start(esp_codec_dev_handle_t dev, nam::DSP *dsp, float model_nor
     if (s_tone_eq == nullptr) {
         if (tone_eq_open(BOARD_AUDIO_SAMPLE_RATE_HZ, &s_tone_eq) != ESP_OK) {
             ESP_LOGE(TAG, "tone_eq_open failed");
+        }
+    }
+    if (s_pacer_timer == nullptr) {
+        const esp_timer_create_args_t tcfg = {
+            .callback = pacer_timer_isr,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_ISR,
+            .name = "nam_pacer",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&tcfg, &s_pacer_timer) != ESP_OK) {
+            ESP_LOGE(TAG, "nam_pacer timer create failed");
         }
     }
     audio_task_set_eq(1, 5.0f, 5.0f, 5.0f);

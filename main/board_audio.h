@@ -18,8 +18,14 @@ extern "C" {
 /* 2 descriptors = 2.67 ms I2S buffering at 64 frames / 48 kHz. Fallback 3 if USB/SPI contention. */
 #define BOARD_AUDIO_DMA_DESC 2
 
+typedef enum {
+    AUDIO_ROUTE_I2S = 0,
+    AUDIO_ROUTE_USB = 1,
+} audio_route_t;
+
 esp_err_t board_audio_init_i2c(void);
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out);
+bool board_audio_is_available(void);
 esp_err_t board_audio_set_hw_bypass(bool enabled);
 bool board_audio_get_hw_bypass(void);
 

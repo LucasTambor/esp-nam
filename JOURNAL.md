@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-27 — `GT911` touch fails on `I2C1` when `M144` / `ES8388` is disconnected
+
+- Symptom: Booting without `M144` logged `GT911: touch_gt911_read_cfg(419): GT911 read error!` (`ESP_ERR_INVALID_RESPONSE`) when `M144` was completely unplugged, and `i2c.master: clear bus failed` when only `M144` `3V3` (`J1` Pin 1) was unplugged while `SDA`/`SCL` stayed attached.
+- Root cause: Four factors affected shared `I2C_NUM_1` (`GPIO7`/`GPIO8`): (1) on cold power-up with floating `INT`, `GT911` latches backup address `0x14` (`ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP`), which `bsp_touch_new()` (`0x5D` only) never probes; (2) when `M144` is removed, its `4.7 kOhm` external pull-ups disappear, slowing `SDA`/`SCL` rise time across the 15-pin DSI FPC so `100 kHz` `GT911` transfers NACK while `<= 50 kHz` succeeds (`I2C1 scan: 0x14 0x18`); (3) ESP-IDF `i2c_master_probe()` omits `s_i2c_hw_fsm_reset()` on NACK while `i2c_master_bus_reset()` clocks 9 raw `SCL` pulses without a STOP frame; and (4) leaving `SDA`/`SCL`/`GND` wired to an unpowered `M144` (`3V3` disconnected) clamps `SDA`/`SCL` low via ESD diodes.
+- Fix: Probe `ES8388` via synchronous `i2c_master_transmit_receive()` and remove absent `ES8388` / `M144` device handles; enable internal pull-ups on `GPIO7`/`GPIO8` in `board_audio_init_i2c()`; detect `GT911` across both `0x5D` and backup `0x14` and run `GT911` panel I/O at `40 kHz` (`DISPLAY_TOUCH_I2C_HZ`) in `display_init.c`.
+- Files: `components/es8388_audio/es8388_audio.c`, `components/audio_module/include/audio_module.h`, `components/audio_module/audio_module.c`, `main/board_audio.c`, `main/main.cpp`, `main/hmi/display_init.c`, `main/CMakeLists.txt`
+- Validation: pass. With `M144` completely disconnected, boot logs `ES8388 codec (0x10) not detected (ESP_ERR_NOT_FOUND); I/O falling back to USB audio`, `GT911: TouchPad_ID:0x39,0x31,0x31`, and `1024x600 MIPI-DSI active, GT911 touch active @ 0x14`; `audio` reports `i2s_codec offline (fallback to usb)` and `active=usb (fallback)` with responsive touch UI.
+
 ### 2026-11-26 — `nam_p4` `MALLOC_CAP_INTERNAL` spilled into LP `RTCRAM` and starved `SDMMC` DMA
 
 - Symptom: Loading an 8-channel `NAM-P4 PIE` model logged `SPIRAM fallback for p4_hist`, `sdmmc_cmd: allocate_dma_buf: not enough mem, err=0x101`, and `rms_error 0.114..0.152` on silicon even though the exact same `nam_p4_a2.cpp` class achieved `rms_error 0.000080..0.000175` on host and `nam_p4_self_test` passed with `max_lsb_diff = 0` on `L2MEM`.

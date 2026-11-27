@@ -22,6 +22,7 @@ idf_component_register(
         audio_module
         console
         espressif__esp32_p4_function_ev_board_noglib
+        espressif__esp_lcd_touch_gt911
         espressif__esp_codec_dev
         espressif__esp_lvgl_adapter
         lvgl__lvgl

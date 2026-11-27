@@ -20,12 +20,17 @@ static const i2s_std_gpio_config_t s_pins = {
     .din = GPIO_NUM_33,  /* J1 Pin 29 -> M144 M-Bus Pin 26 (I2S_IN / ASDOUT) */
 };
 
+static bool s_i2s_available = false;
+
 esp_err_t board_audio_init_i2c(void)
 {
     const esp_err_t err = bsp_i2c_init();
     if (err != ESP_OK) {
         return err;
     }
+    /* Keep internal pull-ups active when M144's external 4.7 kOhm pull-ups are absent. */
+    (void)gpio_pullup_en(BSP_I2C_SDA);
+    (void)gpio_pullup_en(BSP_I2C_SCL);
     i2c_dev_t *hw = I2C_LL_GET_HW(BSP_I2C_NUM);
     i2c_ll_master_set_filter(hw, BOARD_I2C_GLITCH_FILTER_CNT);
     i2c_ll_update(hw);
@@ -34,6 +39,12 @@ esp_err_t board_audio_init_i2c(void)
 
 esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
 {
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+    s_i2s_available = false;
+
     const es8388_audio_config_t cfg = {
         .i2c_bus = bsp_i2c_get_handle(),
         .i2c_port = BSP_I2C_NUM,
@@ -51,15 +62,27 @@ esp_err_t board_audio_start(esp_codec_dev_handle_t *out)
         .i2c_speed_hz = BOARD_AUDIO_I2C_SPEED_HZ,
         .low_drive_strength = true,
     };
-    return es8388_audio_open(&cfg, out);
+    const esp_err_t err = es8388_audio_open(&cfg, out);
+    if (err == ESP_OK && *out != NULL) {
+        s_i2s_available = true;
+    }
+    return err;
+}
+
+bool board_audio_is_available(void)
+{
+    return s_i2s_available;
 }
 
 esp_err_t board_audio_set_hw_bypass(bool enabled)
 {
+    if (!s_i2s_available) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     return es8388_audio_set_hw_bypass(enabled);
 }
 
 bool board_audio_get_hw_bypass(void)
 {
-    return es8388_audio_get_hw_bypass();
+    return s_i2s_available && es8388_audio_get_hw_bypass();
 }

@@ -205,6 +205,23 @@ esp_err_t es8388_audio_open(const es8388_audio_config_t *cfg, esp_codec_dev_hand
         return ESP_FAIL;
     }
 
+    /* Probe ES8388 via synchronous register read before allocating I2S channels (resets I2C FSM cleanly on NACK). */
+    uint8_t probe_reg = 0x00;
+    uint8_t probe_val = 0x00;
+    esp_err_t probe_err = ESP_ERR_NOT_FOUND;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        probe_err = i2c_master_transmit_receive(s_i2c_ctrl.dev_handle, &probe_reg, 1, &probe_val, 1,
+                                                ES8388_I2C_TIMEOUT_MS);
+        if (probe_err == ESP_OK) {
+            break;
+        }
+        esp_rom_delay_us(ES8388_I2C_RETRY_US);
+    }
+    if (probe_err != ESP_OK) {
+        (void)ctrl_close(ctrl_if);
+        return ESP_ERR_NOT_FOUND;
+    }
+
     es8388_codec_cfg_t codec_cfg = {
         .ctrl_if = ctrl_if,
         .gpio_if = NULL,

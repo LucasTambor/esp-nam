@@ -15,6 +15,7 @@ extern "C" {
 #define AUDIO_MODULE_REG_HP_INSERT 0x20
 
 esp_err_t audio_module_init(i2c_master_bus_handle_t bus);
+void audio_module_deinit(void);
 esp_err_t audio_module_set_mic_enabled(bool enabled);
 /* Register 0x10. true = national, ground on the ring. false = CTIA, mic on the ring.
  * A stereo TRS plug uses national. M5Module-Audio writes AUDIO_HPMODE_NATIONAL (1). */

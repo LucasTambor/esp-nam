@@ -15,12 +15,24 @@ esp_err_t audio_module_init(i2c_master_bus_handle_t bus)
     if (bus == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (s_dev != NULL) {
+        (void)i2c_master_bus_rm_device(s_dev);
+        s_dev = NULL;
+    }
     const i2c_device_config_t cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = AUDIO_MODULE_I2C_ADDR,
         .scl_speed_hz = AUDIO_MODULE_I2C_HZ,
     };
     return i2c_master_bus_add_device(bus, &cfg, &s_dev);
+}
+
+void audio_module_deinit(void)
+{
+    if (s_dev != NULL) {
+        (void)i2c_master_bus_rm_device(s_dev);
+        s_dev = NULL;
+    }
 }
 
 static esp_err_t write_reg(uint8_t reg, uint8_t value)
