@@ -8,7 +8,7 @@
 #include <NAM/wavenet/a2_fast.h>
 #include <NAM/wavenet/model.h>
 
-#include "a2_esp_s3.h"
+#include "a2_lite_p4.h"
 #include <namb/binary_parser_registry.h>
 #include <namb/namb_format.h>
 
@@ -317,9 +317,9 @@ std::unique_ptr<nam::ModelConfig> load_wavenet_a2(BinaryReader &r, const float *
     wc->head_scale = 0.0f;
 
     int a2_channels = 0;
-    if (is_a2_wavenet_config(*wc, &a2_channels)) {
+    if (is_a2_wavenet_config(*wc, &a2_channels) && a2_channels == 3) {
         (void)meta;
-        return nam::wavenet::a2_esp_s3::create_a2_esp_s3_config(a2_channels, -1.0);
+        return nam::wavenet::a2_lite_p4::create_a2_lite_p4_config(-1.0);
     }
     return wc;
 }

@@ -1,9 +1,10 @@
 ---
 name: esp-nam-rules
 description: >-
-  Rules for the esp-nam ESP-IDF port of Neural Amp Modeler on M5Stack CoreS3
-  with the Audio Module. Use when editing this repository, adding firmware,
-  touching NAM Core, ES8388, I2S, milestones, JOURNAL.md, or ARCHITECTURE.md.
+  Rules for the esp-nam ESP-IDF Neural Amp Modeler firmware on the
+  ESP32-P4X-Function-EV-Board with the M5Stack Module Audio. Use when editing
+  this repository, adding firmware, touching NAM Core, ES8388, I2S,
+  JOURNAL.md, or ARCHITECTURE.md.
 ---
 
 # esp-nam rules

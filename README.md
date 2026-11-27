@@ -27,7 +27,7 @@ Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) 
 
 ### 1. M5Stack Module Audio (`M144`) Switch
 
-Set the internal slide switch **`S1`** on the `M5Stack Module Audio` to **Config B** (CoreS3 position):
+Set the internal slide switch **`S1`** on the `M5Stack Module Audio` to **Config B**:
 
 - `M-Bus Pin 22` -> `ES8388 MCLK`
 - `M-Bus Pin 24` -> `ES8388 SCLK`
@@ -214,7 +214,7 @@ main/
     ui.{h,cpp}          ESP-NAM LVGL v9 interface, /sdcard modals, and Settings/Telemetry modal
 components/
   nam/                  Compiles upstream NeuralAmpModelerCore (WHOLE_ARCHIVE ConfigParserRegistry)
-  namb/                 .namb binary loader + dual-core 3-channel A2EspS3Model<3> in SRAM/IRAM
+  namb/                 .namb binary loader + dual-core 3-channel A2LiteP4Model in L2MEM/IRAM
   nam_amp/              Sole caller of virtual nam::DSP::process, prewarm, and -18 dBFS normalization
   nam_p4/               ESP32-P4 128-bit RISC-V PIE (Xesppie) A2-Full engine, calibrator, p4_a2_kernels.S
   cab_ir/               .wav loader, esp_ae_rate_cvt resampler, passband normalizer, 1024-tap float FIR

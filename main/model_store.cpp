@@ -1,6 +1,6 @@
 #include "model_store.h"
 
-#include "a2_esp_s3.h"
+#include "a2_lite_p4.h"
 #include "audio_task.h"
 #include "board_audio.h"
 #include "bsp/esp-bsp.h"
@@ -445,7 +445,7 @@ static std::unique_ptr<nam::DSP> build_nam_dsp_from_json(const nlohmann::json &j
             }
             if (a2_ch == 3) {
                 set_loading_stage(75, "Prewarming A2 3ch float");
-                return nam::create_dsp(nam::wavenet::a2_esp_s3::create_a2_esp_s3_config(3, sr), std::move(weights),
+                return nam::create_dsp(nam::wavenet::a2_lite_p4::create_a2_lite_p4_config(sr), std::move(weights),
                                        top_meta);
             }
         }

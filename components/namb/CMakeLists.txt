@@ -6,7 +6,7 @@ idf_component_register(
         "${NAMB_ROOT}/namb/get_dsp_namb.cpp"
         "namb_init.cpp"
         "namb_wavenet_a2.cpp"
-        "a2_esp_s3.cpp"
+        "a2_lite_p4.cpp"
     INCLUDE_DIRS
         "include"
         "${NAMB_ROOT}"

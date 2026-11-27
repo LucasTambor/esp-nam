@@ -128,7 +128,7 @@ Both FreeRTOS idle tasks are detached from the task watchdog (`idle_core_mask = 
 Unlike multi-slot pipelines that introduce an extra `1.33 ms` block hop between cores, ESP-NAM completes the entire 64-frame DSP graph **within the same I2S block period**:
 
 1. `audio_task` (Core 0) wakes from `esp_codec_dev_read`, runs the Noise Gate (`~0.01 ms`), posts the 64-frame buffer to `nam_stage_b` (Core 1), and immediately enters `wait_stage_b_and_help(s_wait_budget)`.
-2. For every layer of `nam_p4` (`23` layers + head), every layer of `A2EspS3Model<3>`, and the `1,024`-tap `cab_ir` convolver, `p4_parallel_runner` publishes the upper half-block `[32..64)` via a lock-free atomic state machine (`kSliceIdle -> kSliceReady -> kSliceClaimed -> kSliceIdle`) **before** Core 1 executes `[0..32)`, so Core 1 and Core 0 compute their 32-frame halves simultaneously.
+2. For every layer of `nam_p4` (`23` layers + head), every layer of `A2LiteP4Model`, and the `1,024`-tap `cab_ir` convolver, `p4_parallel_runner` publishes the upper half-block `[32..64)` via a lock-free atomic state machine (`kSliceIdle -> kSliceReady -> kSliceClaimed -> kSliceIdle`) **before** Core 1 executes `[0..32)`, so Core 1 and Core 0 compute their 32-frame halves simultaneously.
 3. If Core 0 is briefly preempted, Core 1 reclaims `[32..64)` via `compare_exchange_strong` if unclaimed so forward progress never deadlocks.
 4. `s_wait_budget` is bounded to `15/16` of the block period (`500,000` cycles = `1.250 ms`), reserving `83 us` on Core 0 for `tone_eq` (`~20 us`), output trim, and `esp_codec_dev_write`. If an unaccelerated oversized float model exceeds `1.250 ms`, Core 0 falls back cleanly to gated dry audio for that block, increments `missed`, and Core 1 yields `2 ms` afterward so `LVGL` (Core 1, prio 5) always stays responsive.
 
@@ -176,7 +176,7 @@ Stored at `/sdcard/<model_filename>.p4cache`. Invalidated automatically if `magi
 ### 2. `NAM Core` Float & `A2-Lite` (`components/nam`, `components/namb`, `components/nam_amp`)
 
 - `components/nam` compiles upstream `NeuralAmpModelerCore` with `WHOLE_ARCHIVE` so static `ConfigParserRegistry` constructors for `WaveNet`, `SlimmableContainer`, `LSTM`, `ConvNet`, and `Linear` remain linked. `Activation::enable_fast_tanh()` accelerates `LSTM` / `tanh` models.
-- 3-channel `A2-Lite` / `Nano` WaveNets (both `.nam` JSON and `.namb` binary, including `SlimmableContainer` at `slim 0.0`) dispatch to `A2EspS3Model<3>` (`components/namb/a2_esp_s3.cpp`), placing weights (`5.9 KiB`) and history rings (`~54 KiB`) in internal SRAM with `IRAM_ATTR` dual-core execution.
+- 3-channel `A2-Lite` / `Nano` WaveNets (both `.nam` JSON and `.namb` binary, including `SlimmableContainer` at `slim 0.0`) dispatch to `A2LiteP4Model` (`components/namb/a2_lite_p4.cpp`), placing weights (`5.9 KiB`) and history rings (`~54 KiB`) in HP `L2MEM` SRAM (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`) with `IRAM_ATTR` dual-core execution.
 - `components/nam_amp` is the sole caller of virtual `nam::DSP::process`, handling cooperative `prewarm()` yielding during background loads and computing `-18.0 dBFS` loudness normalization (`powf(10, (-18.0 - loudness_db) / 20)`).
 
 ### 3. Zero-Latency `.wav` Cabinet IR Convolver (`components/cab_ir`)
@@ -260,7 +260,7 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
 | `NeuralAmpModelerCore` | submodule | `third_party/NeuralAmpModelerCore` | Upstream MIT C++ DSP architectures, `.nam` JSON validator, and `.wav` decoder |
 | `nam-binary-loader` | submodule | `third_party/nam-binary-loader` | Upstream MIT `.namb` binary model parser (`get_dsp_namb`) |
 | `nam` | library | `components/nam` | Builds `NeuralAmpModelerCore` (`WHOLE_ARCHIVE`, `-O3`, `NAM_SAMPLE_FLOAT`) |
-| `namb` | library | `components/namb` | `.namb` wrapper + dual-core `A2EspS3Model<3>` (`3ch` A2-Lite) in SRAM/IRAM |
+| `namb` | library | `components/namb` | `.namb` wrapper + dual-core `A2LiteP4Model` (`3ch` A2-Lite) in `L2MEM`/`IRAM` |
 | `nam_amp` | library | `components/nam_amp` | Sole caller of `nam::DSP::process`, cooperative prewarm, `-18 dBFS` loudness gain |
 | `nam_p4` | library | `components/nam_p4` | ESP32-P4 `Xesppie` 128-bit SIMD 8-channel `A2-Full` engine, calibrator, `.p4cache` blob |
 | `cab_ir` | library | `components/cab_ir` | `.wav` loader, `esp_ae_rate_cvt` resampler, passband normalizer, dual-core `1,024`-tap FIR |
@@ -284,7 +284,6 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
   - `lvgl/lvgl` (`^9.6.0~1`) & `espressif/esp_lvgl_adapter` (`^0.8.0`): Thread-safe MIPI-DSI `DMA2D` partial rendering and `GT911` input binding.
 - **Rejected**:
   - `bsp_audio_init` / `bsp_audio_codec_*`: Targets the onboard mono `ES8311` (`I2S_NUM_1`) and `NS4150B` speaker PA rather than external stereo `M144` `ES8388` on `J1`.
-  - `espressif/m5stack_core_s3`: `esp32s3`-only BSP.
   - `espp/audio`: Pulls an unnecessary C++ framework where `esp_codec_dev` provides direct codec access.
   - `espressif/esp-nn`: Image-oriented int8 CNN kernels lacking dilated WaveNet residual/head primitives.
 
@@ -306,7 +305,7 @@ Measured on **`ESP32-P4X-Function-EV-Board` (`ESP32-P4` rev `v3.2` @ `400 MHz`)*
 | --- | --- | ---: | ---: | ---: | --- | ---: |
 | **8ch `A2-Full` (`NAM Core` baseline)** | `float32` (PSRAM, 1 core) | `3,900,021` | `9.750 ms` | `9.81 ms` | Reference | Over budget |
 | **8ch `A2-Full` (`NAM-P4 PIE`)** | `int16 Xesppie` (`L2MEM`, 2 cores) | `402,426` | **`1.006 ms`** | `1.020 ms` | `RMS 1.46e-4 .. 1.77e-4` | **`0`** (`9.69x` speedup) |
-| **3ch `A2-Lite` (`A2EspS3Model<3>`)** | `float32` (`L2MEM`, 2 cores) | `249,666` | **`0.624 ms`** | `0.721 ms` | Exact IEEE `float32` | **`0`** |
+| **3ch `A2-Lite` (`A2LiteP4Model`)** | `float32` (`L2MEM`, 2 cores) | `249,666` | **`0.624 ms`** | `0.721 ms` | Exact IEEE `float32` | **`0`** |
 | **Cabinet IR (`1,024` taps = `21.3 ms`)** | `float32` (`L2MEM`, 2 cores) | `~44,000` | **`~0.110 ms`** | `~0.13 ms` | `max_err < 1e-5` | **`0`** |
 | **Full Chain (`8ch PIE + 1,024-tap IR + 3-Band EQ`)** | `Xesppie` + `float32` + `Q27` | `~450,000` | **`~1.13 ms`** | `< 1.25 ms` | Studio transparent | **`0`** (`3.27 ms` latency) |
 

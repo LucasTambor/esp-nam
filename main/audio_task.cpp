@@ -1,6 +1,6 @@
 #include "audio_task.h"
 
-#include "a2_esp_s3.h"
+#include "a2_lite_p4.h"
 #include "board_audio.h"
 #include "esp_attr.h"
 #include "esp_cpu.h"
@@ -292,9 +292,9 @@ IRAM_ATTR static void p4_parallel_runner(nam_p4_slice_fn slice_fn, void *ctx)
     }
 }
 
-IRAM_ATTR static void a2_s3_slice_adapter(void *ctx, int begin, int end)
+IRAM_ATTR static void a2_lite_p4_slice_adapter(void *ctx, int begin, int end)
 {
-    auto *job = static_cast<nam::wavenet::a2_esp_s3::FrameJob *>(ctx);
+    auto *job = static_cast<nam::wavenet::a2_lite_p4::FrameJob *>(ctx);
     if (job->layer >= 0) {
         job->model->run_layer_frames(job->layer, job->cond, begin, end);
     } else {
@@ -304,15 +304,15 @@ IRAM_ATTR static void a2_s3_slice_adapter(void *ctx, int begin, int end)
 
 IRAM_ATTR static void parallel_dispatch(int begin, int end, void *ctx)
 {
-    auto *job = static_cast<nam::wavenet::a2_esp_s3::FrameJob *>(ctx);
+    auto *job = static_cast<nam::wavenet::a2_lite_p4::FrameJob *>(ctx);
     if (job == nullptr || job->model == nullptr) {
         return;
     }
     if ((end - begin) != 64) {
-        a2_s3_slice_adapter(ctx, begin, end);
+        a2_lite_p4_slice_adapter(ctx, begin, end);
         return;
     }
-    p4_parallel_runner(a2_s3_slice_adapter, ctx);
+    p4_parallel_runner(a2_lite_p4_slice_adapter, ctx);
 }
 
 IRAM_ATTR static bool wait_stage_b_and_help(uint32_t budget_cycles)
