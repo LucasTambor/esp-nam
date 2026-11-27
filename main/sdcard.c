@@ -1,11 +1,15 @@
 #include "sdcard.h"
 
 #include "bsp/esp-bsp.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "ir_store.h"
+#include "model_store.h"
 #include "sdmmc_cmd.h"
 
 #include <dirent.h>
@@ -108,6 +112,20 @@ static void sdcard_worker_task(void *arg)
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_cached.probing = true;
         refresh_status_locked();
+        const bool mounted = s_cached.mounted;
+        s_cached.probing = true;
+        xSemaphoreGive(s_lock);
+
+        if (mounted) {
+            (void)model_store_scan_files(NULL, 0);
+            (void)ir_store_scan_files(NULL, 0);
+        } else {
+            model_store_mark_sd_absent();
+            ir_store_mark_sd_absent();
+        }
+
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_cached.probing = false;
         xSemaphoreGive(s_lock);
     }
 }
@@ -116,7 +134,11 @@ void sdcard_init(void)
 {
     ensure_lock();
     if (s_worker == NULL) {
-        xTaskCreatePinnedToCore(sdcard_worker_task, "sd_worker", 4096, NULL, 3, &s_worker, 0);
+        const uint32_t stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        if (xTaskCreatePinnedToCoreWithCaps(sdcard_worker_task, "sd_worker", 6144, NULL, 3, &s_worker, 0,
+                                            stack_caps) != pdPASS) {
+            xTaskCreatePinnedToCore(sdcard_worker_task, "sd_worker", 4096, NULL, 3, &s_worker, 0);
+        }
     }
     sdcard_request_refresh();
 }
@@ -154,6 +176,13 @@ void sdcard_get_cached_status(sdcard_status_t *out)
 
 void sdcard_request_refresh(void)
 {
+    ensure_lock();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(5)) == pdTRUE) {
+        s_cached.probing = true;
+        xSemaphoreGive(s_lock);
+    } else {
+        s_cached.probing = true;
+    }
     if (s_worker != NULL) {
         xTaskNotifyGive(s_worker);
     }

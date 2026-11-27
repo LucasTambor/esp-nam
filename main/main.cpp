@@ -92,15 +92,15 @@ extern "C" void app_main(void)
     audio_task_set_usb_output_volume(initial.usb_out_vol);
     audio_task_set_bypass(1);
 
-    sdcard_init();
-    model_store_set_initial_slim(initial.slim_value);
-    model_store_init();
-    ir_store_init();
-
     lv_display_t *disp = display_init();
     if (disp != nullptr) {
         ui_init(disp);
     }
+
+    sdcard_init();
+    model_store_set_initial_slim(initial.slim_value);
+    model_store_init();
+    ir_store_init();
 
     const int i2s_ms = (BOARD_AUDIO_DMA_DESC * BOARD_AUDIO_BLOCK_FRAMES * 1000) / BOARD_AUDIO_SAMPLE_RATE_HZ;
     if (dev != nullptr) {

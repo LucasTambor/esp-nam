@@ -710,7 +710,7 @@ void console_start(void)
     esp_console_repl_t *repl = nullptr;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "nam> ";
-    repl_config.task_stack_size = 16384;
+    repl_config.task_stack_size = 8192;
     repl_config.task_priority = 2;
     repl_config.task_core_id = 0;
     const esp_err_t repl_err = esp_console_new_repl_stdio(&repl_config, &repl);

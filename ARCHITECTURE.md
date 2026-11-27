@@ -31,8 +31,9 @@ flowchart LR
     nvs <--> irWorker
     nvs <--> nvsFlush["nvs_flush (Core 0, prio 1)"]
 
-    gt911["GT911 Touch (I2C1)"] --> lvglTask["ESP-NAM LVGL v9 HMI (Core 1, prio 5)"]
-    lvglTask -->|"MIPI-DSI DMA2D"| lcd["7-inch 1024x600 LCD"]
+    gt911["GT911 Touch (I2C1)"] -->|"100 Hz poll"| touchPoll["gt911_poll (Core 0, prio 6)"]
+    touchPoll -->|"Atomic + tap latch"| lvglTask["ESP-NAM LVGL v9 HMI (Core 0/1, prio 6)"]
+    lvglTask -->|"MIPI-DSI DMA2D TRIPLE_PARTIAL"| lcd["7-inch 1024x600 LCD"]
     lvglTask <-->|"Lock-free atomics"| stageA
     lvglTask <-->|"Lock-free atomics"| postChain
     lvglTask -.->|"400 ms debounce"| nvsFlush
@@ -121,12 +122,13 @@ Two full-chain bypass paths are supported:
 | `audio_task` | Core 0 | `19` | `8 KiB` Internal | `I2S_NUM_0` / `esp_timer` `48 kHz` block pacer, I/O router, Noise Gate, `[32..64)` slice helper, EQ, Trim |
 | `usb_lib` / `uac_cls` | Core 0 | `17` | `2 x 4 KiB` PSRAM | `OTG_HS` USB Host Library & UAC 1.0 isochronous URB completion/resubmission loops |
 | `uac_rx` / `uac_tx` | Core 0 | `16` | `2 x 6 KiB` PSRAM | `16/24/32-bit` PCM pack/unpack + `TX_DONE`/`RX_DONE` streaming pumps feeding `L2MEM` SPSC rings |
-| `esp_lv_adapter` | Core 1 | `5` | `12 KiB` PSRAM | LVGL v9 rendering (`DMA2D` flush) + `GT911` capacitive touch polling + `30 Hz` UI sync timer |
+| `esp_lv_adapter` | Any (`-1`) | `6` | `12 KiB` PSRAM | Inline LVGL v9 rendering (`LV_OS_NONE`, `TRIPLE_PARTIAL` `DMA2D`) + `30 Hz` UI sync timer |
+| `gt911_poll` | Core 0 | `6` | `3 KiB` PSRAM | `100 Hz` (`10 ms`) `GT911` `I2C1` poller with sub-frame tap latch feeding `custom_touch_read` |
 | `uac_mgr` | Core 0 | `4` | `6 KiB` PSRAM | Async UAC 1.0 enumeration, `48 kHz` alt selection, EP0 volume/mute control, hot-unplug teardown |
-| `model_worker` | Core 0 | `3` | `32 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
+| `model_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
 | `ir_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.wav` decoding, `esp_ae_rate_cvt` resampling, passband normalization |
-| `sd_worker` | Core 0 | `3` | `6 KiB` Internal | Background SDMMC Slot 0 mount/capacity probe |
-| `console_repl` | Core 0 | `2` | `16 KiB` Internal | Interactive `nam>` shell over USB Serial/JTAG |
+| `sd_worker` | Core 0 | `3` | `6 KiB` PSRAM | Background SDMMC Slot 0 mount, capacity probe, and `O(N)` RAM file-catalog refresh |
+| `console_repl` | Core 0 | `2` | `8 KiB` Internal | Interactive `nam>` shell over USB Serial/JTAG |
 | `nvs_flush` | Core 0 | `1` | `3 KiB` Internal | `400 ms` coalesced NVS writer for knob and switch changes |
 
 Both FreeRTOS idle tasks are detached from the task watchdog (`idle_core_mask = 0`) so sustained DSP + 60 Hz UI rendering never triggers interrupt-context watchdog prints.
@@ -138,7 +140,7 @@ Unlike multi-slot pipelines that introduce an extra `1.33 ms` block hop between 
 1. `audio_task` (Core 0) wakes from `esp_codec_dev_read`, runs the Noise Gate (`~0.01 ms`), posts the 64-frame buffer to `nam_stage_b` (Core 1), and immediately enters `wait_stage_b_and_help(s_wait_budget)`.
 2. For every layer of `nam_p4` (`23` layers + head), every layer of `A2LiteP4Model`, and the `1,024`-tap `cab_ir` convolver, `p4_parallel_runner` publishes the upper half-block `[32..64)` via a lock-free atomic state machine (`kSliceIdle -> kSliceReady -> kSliceClaimed -> kSliceIdle`) **before** Core 1 executes `[0..32)`, so Core 1 and Core 0 compute their 32-frame halves simultaneously.
 3. If Core 0 is briefly preempted, Core 1 reclaims `[32..64)` via `compare_exchange_strong` if unclaimed so forward progress never deadlocks.
-4. `s_wait_budget` is bounded to `15/16` of the block period (`500,000` cycles = `1.250 ms`), reserving `83 us` on Core 0 for `tone_eq` (`~20 us`), output trim, and `esp_codec_dev_write`. If an unaccelerated oversized float model exceeds `1.250 ms`, Core 0 falls back cleanly to gated dry audio for that block, increments `missed`, and Core 1 yields `2 ms` afterward so `LVGL` (Core 1, prio 5) always stays responsive.
+4. `s_wait_budget` is bounded to `15/16` of the block period (`500,000` cycles = `1.250 ms`), reserving `83 us` on Core 0 for `tone_eq` (`~20 us`), output trim, and `esp_codec_dev_write`. If an unaccelerated oversized float model exceeds `1.250 ms`, Core 0 falls back cleanly to gated dry audio for that block, increments `missed`, and Core 1 yields `2 ms` afterward so `LVGL` (Core 0/1, prio 6) always stays responsive.
 
 ### End-to-End Latency Breakdown
 
@@ -216,22 +218,22 @@ Wraps `espressif/esp_audio_effects` `esp_ae_eq` (`48 kHz`, mono, `ESP_AE_BIT32`)
 
 | Region | Address / Size | Usage & Hardware Constraints |
 | --- | --- | --- |
-| **HP `L2MEM` SRAM** | `0x4FF00000` (`768 KB` total, `256 KB` L2 cache + `~512 KB` SRAM) | `.iram1` hot kernels, FreeRTOS/ISR/audio stacks, `NAM-P4 PIE` histories & weights, `cab_ir` buffers, `LVGL` `DOUBLE_PARTIAL` draw buffers, `I2S` & `SDMMC` DMA. Accessible to 128-bit `Xesppie` vector loads and GDMA. |
+| **HP `L2MEM` SRAM** | `0x4FF00000` (`768 KB` total, `256 KB` L2 cache + `~512 KB` SRAM) | `.iram1` hot kernels, FreeRTOS/ISR/audio stacks, `NAM-P4 PIE` histories & weights, `cab_ir` buffers, `LVGL` `TRIPLE_PARTIAL` draw buffer, `I2S` & `SDMMC` DMA. Accessible to 128-bit `Xesppie` vector loads and GDMA. |
 | **LP `RTCRAM` & `SPM`** | `0x50108000` (`32 KB`), `0x30100000` (`8 KB`) | Tagged `MALLOC_CAP_INTERNAL` by ESP-IDF **without** `MALLOC_CAP_DMA`. **Inaccessible** to 128-bit HP PIE vector loads and `SDMMC` DMA. Excluded from all DSP allocations by requiring `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`. |
-| **Hex PSRAM (`32 MB`)** | External `250 MHz` (`128 B` L2 cache line) | Application `.text`/`.rodata` (`XIP`), `3 x 1.2 MB` MIPI-DSI DPI framebuffers (`73.7 MB/s` scanout), `.nam` JSON DOM & temporary float calibration arrays, NVS cache, `LVGL` / `model_worker` / `ir_worker` stacks, and float `LSTM`/`ConvNet` state. |
+| **Hex PSRAM (`32 MB`)** | External `250 MHz` (`128 B` L2 cache line) | Application `.text`/`.rodata` (`XIP`), `3 x 1.2 MB` MIPI-DSI DPI framebuffers (`73.7 MB/s` scanout), LVGL widget/style heap, `/sdcard` filename catalogs, `.nam` JSON DOM & temporary float calibration arrays, NVS cache, `LVGL` / `gt911_poll` / `model_worker` / `ir_worker` / `sd_worker` stacks, and float `LSTM`/`ConvNet` state. |
 
 ### Internal `L2MEM` Allocation Budget (Active 8ch `NAM-P4 PIE` + `1,024`-Tap Cab IR)
 
 | Consumer | Size (approx.) | Notes |
 | --- | ---: | --- |
-| `NamP4A2Model` 23 `int16` history rings (`max_lookback + 64`) | `121.9 KiB` | `16`-byte aligned in `L2MEM` |
+| `NamP4A2Model` 23 `int16` history rings (`max_lookback + 64`) | `121.9 KiB` | `16`-byte aligned in `L2MEM` (`0` PSRAM spill) |
 | `NamP4A2Model` `int16`/`int64` weights, biases & scratch | `~53.0 KiB` | `conv_w`, `l1x1_w`, `64-bit` folded biases, block scratch |
-| `LVGL` `DOUBLE_PARTIAL` draw buffers (`1024 x 10 x 2 B x 2`) | `40.0 KiB` | Reduced from `120 KiB` (`TRIPLE_PARTIAL` 20-row) in `display_init.c` |
+| `LVGL` `TRIPLE_PARTIAL` draw buffer (`1024 x 14 x 2 B`) | `28.0 KiB` | Single `L2MEM` partial strip blitted via `DMA2D` across `3` PSRAM DPI buffers |
 | `audio_task` (`8 KiB`) + `nam_stage_b` (`12 KiB`) stacks | `20.0 KiB` | Internal SRAM for deterministic interrupt/context latency |
 | `cab_ir` `1,024`-tap `h_rev` + `x_hist` + `y_work` | `8.5 KiB` | `128`-byte cache-line aligned (`[0..31]` / `[32..63]` false-sharing free) |
 | `uac_audio` RX + TX `float32` SPSC rings (`2 x 1,024f`) | `8.0 KiB` | Lock-free cross-clock `L2MEM` rings (`+ ~14 KiB` HCD/UAC DMA URBs when active) |
 | Enforced `SDMMC` DMA reserve (`kDmaReserveBytes`) | `>= 24.0 KiB` | Guarantees 512-byte DMA bounce buffers for `/sdcard` reads/writes |
-| Remaining free `L2MEM` DMA headroom | `~42..51 KiB` | Verified on silicon (`51.0 KiB` DMA free / `92.5 KiB` total internal free with 8ch PIE + IR + UAC) |
+| Remaining free `L2MEM` DMA headroom | `~48 KiB` | Verified on silicon (`88.5 KiB` total internal free with 8ch PIE + IR + UAC + UI) |
 
 When switching models or IRs, `model_store` and `ir_store` hold the audio pipeline via `s_swap_mutex` and **free the previous instance before allocating the next**, preventing peak `L2MEM` overlap.
 
@@ -253,9 +255,10 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
 | `CONFIG_ESP32P4_REV_MIN_301` | `y` | Targets ESP32-P4 silicon revision `v3.1+` (`v3.2` on EV-Board) |
 | `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400` | `y` | Full `400 MHz` HP RISC-V clock (`533,333` cycles per `1.333 ms` block) |
 | `CONFIG_SPIRAM_SPEED_250M` & `CONFIG_SPIRAM_XIP_FROM_PSRAM` | `y` | Executes cold `.text`/`.rodata` from `250 MHz` Hex PSRAM so NVS flash commits never stall instruction fetch |
-| `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | `1024` | Routes JSON DOM, STL vectors, and LVGL heap (> 1 KB) to `32 MB` PSRAM automatically |
+| `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | `64` | Routes LVGL widget/style heap, JSON DOM, and STL containers (> 64 B) to `32 MB` PSRAM while preserving `L2MEM` DMA for DSP |
+| `CONFIG_LV_OS_NONE` | `y` | Runs LVGL software blend tasks inline inside `esp_lv_adapter`, avoiding prio-3 draw-worker sync stalls and freeing `16 KiB` `L2MEM` |
 | `CONFIG_CACHE_L2_CACHE_256KB` & `LINE_128B` | `y` | Maximizes L2 hit rate and burst throughput for Hex PSRAM + DPI DMA |
-| `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` | `y` | Places `LVGL`, `model_worker`, and `ir_worker` stacks in PSRAM |
+| `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` | `y` | Places `LVGL`, `gt911_poll`, `usb_audio`, `model_worker`, `ir_worker`, and `sd_worker` stacks in PSRAM |
 | `CONFIG_ESP_SYSTEM_MEMPROT` | `n` | Disabled to avoid an ESP-IDF `v6.2-dev` `cpu_region_protect.c` PMP entry OR-mask fault on `SW_CPU_RESET` |
 | `CONFIG_BSP_LCD_DPI_BUFFER_NUMS` & `USE_DMA2D` | `3`, `y` | Tear-free MIPI-DSI scanout with hardware `DMA2D` asynchronous copy |
 | `CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE` & `HUBS_SUPPORTED` | `1024`, `y` | Enumerates composite USB audio/MIDI/HID descriptors and external/internal USB 2.0 hubs |
@@ -292,7 +295,7 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
 | `audio_task` | app | `main/audio_task.cpp` | Dual-core real-time pipeline, `I2S`/`USB` I/O router, `esp_timer` fallback pacer, Gate, EQ, Trim |
 | `model_store` / `ir_store` | app | `main/model_store.cpp`, `main/ir_store.cpp` | Async `/sdcard` scanners/loaders, `.p4cache` persistence, NVS `nam/model` & `nam/ir` |
 | `dsp_settings` / `sdcard` | app | `main/dsp_settings.c`, `main/sdcard.c` | `400 ms` debounced NVS settings writer; mutex-guarded SDMMC Slot 0 manager |
-| `display_init` / `ui` | app | `main/hmi/*` | MIPI-DSI + `GT911` init and `1024x600` `ESP-NAM` LVGL v9 interface |
+| `display_init` / `ui` | app | `main/hmi/*` | `TRIPLE_PARTIAL` MIPI-DSI + `100 Hz` `GT911` poller and `1024x600` `ESP-NAM` LVGL v9 interface |
 | `console` | app | `main/console.cpp` | USB Serial/JTAG `nam>` REPL and `stats` diagnostics |
 
 ### ESP Component Registry Decisions
@@ -314,8 +317,9 @@ When switching models or IRs, `model_store` and `ir_store` hold the audio pipeli
 
 ## Touchscreen HMI & Control Synchronization
 
-- **Zero Blocking on LVGL Timer**: The `30 Hz` `ui_timer_cb` reads only lock-free `audio_task` atomics and mutex-cached snapshots (`model_store_get_info`, `ir_store_get_info`, `sdcard_get_cached_status`). Directory scans (`opendir`/`stat`) run only on explicit modal open or `sd_worker` refresh, never inside periodic render ticks.
-- **Bidirectional Control Consistency**: Touching any rotary arc knob (`Input`, `Threshold`, `Bass`, `Middle`, `Treble`, `Output`) or toggle (`Noise Gate`, `EQ`, `ACTIVE CHAIN`, `CAB IR`) updates `audio_task` atomics immediately (`< 1.33 ms` audio response) and schedules `nvs_flush`. Conversely, running CLI commands (`gain`, `outgain`, `gate`, `eq`, `slim`, `model`, `ir`, `bypass`) updates the same underlying state, and `ui_timer_cb` synchronizes knob arcs, badges, and selector bars on the next frame (skipping any arc currently held under `LV_STATE_PRESSED`).
+- **Decoupled `100 Hz` Touch Poller (`gt911_poll`)**: Because `BSP_LCD_TOUCH_INT` is `GPIO_NUM_NC` on the EV-Board's 15-pin DSI FPC, `display_init.c` polls `GT911` (`0x5D`/`0x14` at `40 kHz` SCL) on a dedicated Core 0 task every `10 ms` (`100 Hz`), skipping redundant `0x814E = 0` writes when `(status & 0x80) == 0` and latching sub-frame press-release taps. `esp_lv_adapter` reads the cached contact state via `custom_touch_read` in `< 1 us` without blocking `lv_timer_handler()` on I2C.
+- **Zero Blocking, Minimal Dirty-Rect Churn & Live `FPS` Telemetry**: The `30 Hz` `ui_timer_cb` reads only lock-free `audio_task` atomics and mutex-cached snapshots (`model_store_get_info`, `ir_store_get_info`, `sdcard_get_cached_status`). `IN`/`OUT` peak meters render all 24 segments inside a single custom `LV_EVENT_DRAW_MAIN_END` widget per column, invalidating only the changed segment rows, while `NAM` and `CAB` selector bars scroll long filenames circularly (`LV_LABEL_LONG_SCROLL_CIRCULAR`) across the `28 KiB` `TRIPLE_PARTIAL` `L2MEM` strip via `DMA2D`. Rendered frame rate (`FPS: xx`) is measured over a `1 s` `esp_timer` window hooked to `LV_EVENT_RENDER_READY` (suppressing self-redraw oscillation when static at `0 FPS`) and displayed alongside `48k | xx ms` latency inside the outer `IN` and `OUT` header route toggles. Sorted `.nam`/`.namb` and `.wav` catalogs are scanned in `O(N)` (`dirent->d_type`) by `sd_worker` and cached in PSRAM so browser modals open in `< 1 ms` using pooled row widgets.
+- **Hybrid Rotary Knobs & Bidirectional Sync**: Dragging vertically on any knob's center cap (`68x68`) or sweeping `1:1` (`3,600 deg/s`) around its outer halo (`98x98`) updates `audio_task` atomics immediately (`< 1.33 ms` audio response) and schedules `nvs_flush`; double-tapping any knob cap, halo, or label resets to default. CLI commands (`gain`, `outgain`, `gate`, `eq`, `slim`, `model`, `ir`, `bypass`) update the same underlying state, and `ui_timer_cb` synchronizes arcs, switches, and selector bars on the next frame (skipping any knob actively dragged).
 - **Safe Engine Hot-Swap (`s_swap_mutex`)**: Loading or clearing either a `.nam` model (`model_worker`) or a `.wav` Cabinet IR (`ir_worker`) acquires `s_swap_mutex`, raises `s_hold`, waits until both `s_stage_a_busy` and `s_stage_b_busy` clear (`<= 1.33 ms`, while `audio_task` outputs clean dry PCM), swaps pointers and resets filter delay lines, resets cycle counters, and releases `s_hold`.
 
 ---

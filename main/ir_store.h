@@ -42,8 +42,17 @@ void ir_store_get_info(ir_store_info_t *out);
 /* Active IR filename, or "none" when unloaded. */
 const char *ir_store_name(void);
 
-/* Scan /sdcard root for sorted .wav filenames. Returns count, or -1 if SD absent. */
+/* Scan /sdcard root for sorted .wav filenames and update RAM catalog. Returns count, or -1 if SD absent. */
 int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files);
+
+/* Non-blocking copy of cached /sdcard .wav catalog: >=0 count, -1 SD absent, -2 initial scan pending. */
+int ir_store_get_cached_files(char names[][IR_STORE_NAME_MAX + 1], int max_files, uint32_t *out_gen);
+
+/* Current catalog generation counter (increments on every scan or SD state transition). */
+uint32_t ir_store_get_catalog_gen(void);
+
+/* Mark cached IR catalog as SD-absent (called by sdcard worker when card is unmounted/missing). */
+void ir_store_mark_sd_absent(void);
 
 /* Non-blocking async load request for HMI ("none" clears the active IR). */
 esp_err_t ir_store_request_load(const char *name);

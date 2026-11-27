@@ -15,6 +15,7 @@
 #include "sdcard.h"
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -80,11 +81,37 @@ struct EngineBuildOutcome {
     float rms_error = 0.0f;
 };
 
+using ModelFileRow = char[MODEL_STORE_NAME_MAX + 1];
+
+static ModelFileRow *alloc_model_file_table(void)
+{
+    void *p = heap_caps_calloc(MODEL_STORE_MAX_FILES, sizeof(ModelFileRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) {
+        p = heap_caps_calloc(MODEL_STORE_MAX_FILES, sizeof(ModelFileRow), MALLOC_CAP_8BIT);
+    }
+    return static_cast<ModelFileRow *>(p);
+}
+
+struct HeapCapsDeleter {
+    void operator()(ModelFileRow *p) const
+    {
+        if (p != nullptr) {
+            heap_caps_free(p);
+        }
+    }
+};
+
+using TempModelFiles = std::unique_ptr<ModelFileRow[], HeapCapsDeleter>;
+
 static SemaphoreHandle_t s_state_lock = nullptr;
+static SemaphoreHandle_t s_catalog_lock = nullptr;
 static TaskHandle_t s_worker_task = nullptr;
 static std::unique_ptr<nam::DSP> s_live;
 static ParsedMeta s_live_meta = {};
 static model_store_info_t s_info = {};
+static ModelFileRow *s_catalog_files = nullptr;
+static int s_catalog_count = -2;
+static uint32_t s_catalog_gen = 0;
 
 static ReqKind s_req_kind = ReqKind::None;
 static char s_req_name[MODEL_STORE_NAME_MAX + 1] = "";
@@ -100,6 +127,12 @@ static float clamp01(float v)
 
 static void ensure_locks(void)
 {
+    if (s_catalog_lock == nullptr) {
+        s_catalog_lock = xSemaphoreCreateMutex();
+    }
+    if (s_catalog_files == nullptr) {
+        s_catalog_files = alloc_model_file_table();
+    }
     if (s_state_lock == nullptr) {
         s_state_lock = xSemaphoreCreateMutex();
         snprintf(s_info.name, sizeof(s_info.name), "none");
@@ -789,30 +822,40 @@ static void perform_set_slim(float slim_val)
 
 int model_store_scan_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files)
 {
-    if (names == nullptr || max_files <= 0) {
-        return 0;
-    }
+    ensure_locks();
     if (sdcard_mount() != ESP_OK) {
+        model_store_mark_sd_absent();
         return -1;
     }
     DIR *dir = opendir(BSP_SD_MOUNT_POINT);
     if (dir == nullptr) {
+        model_store_mark_sd_absent();
         return -1;
     }
 
+    TempModelFiles scanned(alloc_model_file_table());
+    if (!scanned) {
+        closedir(dir);
+        return -1;
+    }
     int count = 0;
     while (struct dirent *entry = readdir(dir)) {
         if (!valid_model_filename(entry->d_name, nullptr)) {
             continue;
         }
-        const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
-        struct stat st = {};
-        if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (entry->d_type == DT_DIR) {
             continue;
         }
-        if (count < max_files) {
+        if (entry->d_type == DT_UNKNOWN) {
+            const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
+            struct stat st = {};
+            if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                continue;
+            }
+        }
+        if (count < MODEL_STORE_MAX_FILES) {
             const size_t nlen = strlen(entry->d_name);
-            memcpy(names[count], entry->d_name, nlen + 1);
+            memcpy(scanned[count], entry->d_name, nlen + 1);
             count++;
         }
     }
@@ -820,21 +863,75 @@ int model_store_scan_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files
 
     for (int i = 1; i < count; ++i) {
         char key[MODEL_STORE_NAME_MAX + 1];
-        memcpy(key, names[i], sizeof(key));
+        memcpy(key, scanned[i], sizeof(key));
         int j = i - 1;
-        while (j >= 0 && strcasecmp(names[j], key) > 0) {
-            memcpy(names[j + 1], names[j], sizeof(key));
+        while (j >= 0 && strcasecmp(scanned[j], key) > 0) {
+            memcpy(scanned[j + 1], scanned[j], sizeof(key));
             --j;
         }
-        memcpy(names[j + 1], key, sizeof(key));
+        memcpy(scanned[j + 1], key, sizeof(key));
     }
-    return count;
+
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    if (count > 0 && s_catalog_files != nullptr) {
+        memcpy(s_catalog_files, scanned.get(), static_cast<size_t>(count) * sizeof(ModelFileRow));
+    }
+    s_catalog_count = count;
+    s_catalog_gen++;
+    xSemaphoreGive(s_catalog_lock);
+
+    const int out_cnt = (names != nullptr && max_files > 0) ? std::min(count, max_files) : count;
+    if (names != nullptr && max_files > 0 && out_cnt > 0) {
+        memcpy(names, scanned.get(), static_cast<size_t>(out_cnt) * sizeof(ModelFileRow));
+    }
+    return out_cnt;
+}
+
+int model_store_get_cached_files(char names[][MODEL_STORE_NAME_MAX + 1], int max_files, uint32_t *out_gen)
+{
+    ensure_locks();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    const int count = s_catalog_count;
+    if (out_gen != nullptr) {
+        *out_gen = s_catalog_gen;
+    }
+    int out_cnt = count;
+    if (count > 0 && names != nullptr && max_files > 0 && s_catalog_files != nullptr) {
+        out_cnt = std::min(count, max_files);
+        memcpy(names, s_catalog_files, static_cast<size_t>(out_cnt) * sizeof(ModelFileRow));
+    }
+    xSemaphoreGive(s_catalog_lock);
+    return out_cnt;
+}
+
+uint32_t model_store_get_catalog_gen(void)
+{
+    ensure_locks();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    const uint32_t gen = s_catalog_gen;
+    xSemaphoreGive(s_catalog_lock);
+    return gen;
+}
+
+void model_store_mark_sd_absent(void)
+{
+    ensure_locks();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    s_catalog_count = -1;
+    s_catalog_gen++;
+    xSemaphoreGive(s_catalog_lock);
 }
 
 static void perform_step(int delta)
 {
-    static char files[MODEL_STORE_MAX_FILES][MODEL_STORE_NAME_MAX + 1];
-    const int count = model_store_scan_files(files, MODEL_STORE_MAX_FILES);
+    TempModelFiles files(alloc_model_file_table());
+    if (!files) {
+        return;
+    }
+    int count = model_store_get_cached_files(files.get(), MODEL_STORE_MAX_FILES, nullptr);
+    if (count < 0) {
+        count = model_store_scan_files(files.get(), MODEL_STORE_MAX_FILES);
+    }
     if (count < 0) {
         xSemaphoreTake(s_state_lock, portMAX_DELAY);
         s_info.loading = false;
@@ -960,7 +1057,11 @@ void model_store_init(void)
     }
 
     if (s_worker_task == nullptr) {
-        xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
+        const uint32_t stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        if (xTaskCreatePinnedToCoreWithCaps(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0,
+                                            stack_caps) != pdPASS) {
+            xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
+        }
     }
 
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
@@ -1111,8 +1212,11 @@ int model_store_set_slim_sync(float slim_value)
 
 int model_store_list(void)
 {
-    static char files[MODEL_STORE_MAX_FILES][MODEL_STORE_NAME_MAX + 1];
-    const int count = model_store_scan_files(files, MODEL_STORE_MAX_FILES);
+    TempModelFiles files(alloc_model_file_table());
+    if (!files) {
+        return 1;
+    }
+    const int count = model_store_scan_files(files.get(), MODEL_STORE_MAX_FILES);
     if (count < 0) {
         printf("sd card absent\n");
         return 1;
@@ -1179,8 +1283,11 @@ int model_store_load(const char *name)
         char *end = nullptr;
         const long idx = strtol(name, &end, 10);
         if (end != name && *end == '\0' && idx >= 1 && idx <= MODEL_STORE_MAX_FILES) {
-            static char files[MODEL_STORE_MAX_FILES][MODEL_STORE_NAME_MAX + 1];
-            const int count = model_store_scan_files(files, MODEL_STORE_MAX_FILES);
+            TempModelFiles files(alloc_model_file_table());
+            if (!files) {
+                return 1;
+            }
+            const int count = model_store_scan_files(files.get(), MODEL_STORE_MAX_FILES);
             if (count < 0) {
                 printf("sd card absent\n");
                 return 1;

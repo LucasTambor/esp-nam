@@ -6,6 +6,7 @@
 #include "esp_heap_caps.h"
 #include "esp_lv_adapter.h"
 #include "esp_private/esp_clk.h"
+#include "esp_timer.h"
 #include "ir_store.h"
 #include "model_store.h"
 #include "sdcard.h"
@@ -22,10 +23,16 @@
 static constexpr int kMeterSegments = 24;
 static constexpr float kMeterMinDb = -60.0f;
 static constexpr float kMeterMaxDb = 0.0f;
+static constexpr int32_t kMeterSegW = 32;
+static constexpr int32_t kMeterSegH = 15;
+static constexpr int32_t kMeterSegPitch = 20;
+static constexpr int32_t kMeterPadX = 6;
+static constexpr int32_t kMeterPadY = 6;
 
 struct MeterColumn {
-    lv_obj_t *segs[kMeterSegments];
+    lv_obj_t *led_box;
     lv_obj_t *db_label;
+    int lit;
     int last_lit;
     int last_db_tenths;
 };
@@ -33,11 +40,17 @@ struct MeterColumn {
 struct KnobWidget {
     lv_obj_t *arc;
     lv_obj_t *val_label;
+    int min_step;
+    int max_step;
     int default_step;
     int step_tenths;
     bool is_dial;
     int last_tenths;
     uint32_t last_tap_ms;
+    int32_t drag_start_y;
+    int drag_start_step;
+    bool cap_dragging;
+    bool suppress_click;
     void (*apply_tenths)(int tenths);
 };
 
@@ -55,8 +68,7 @@ static lv_obj_t *s_eq_switch = nullptr;
 static lv_obj_t *s_eq_state_lbl = nullptr;
 static lv_obj_t *s_bypass_btn = nullptr;
 static lv_obj_t *s_bypass_title = nullptr;
-static lv_obj_t *s_sd_btn = nullptr;
-static lv_obj_t *s_sd_label = nullptr;
+static lv_obj_t *s_fps_lbl = nullptr;
 static lv_obj_t *s_in_route_btn = nullptr;
 static lv_obj_t *s_in_route_lbl = nullptr;
 static lv_obj_t *s_out_route_btn = nullptr;
@@ -84,14 +96,21 @@ enum class BrowserMode : uint8_t {
     Ir = 1,
 };
 
+using ModalFileRow = char[MODEL_STORE_NAME_MAX + 1];
+
 /* Shared File Browser Modal widgets (.nam/.namb and .wav) */
 static BrowserMode s_browser_mode = BrowserMode::Nam;
 static lv_obj_t *s_modal_backdrop = nullptr;
 static lv_obj_t *s_modal_hdr_label = nullptr;
 static lv_obj_t *s_modal_list = nullptr;
 static lv_obj_t *s_modal_count_label = nullptr;
-static char s_modal_files[MODEL_STORE_MAX_FILES][MODEL_STORE_NAME_MAX + 1];
+static lv_obj_t *s_modal_empty_label = nullptr;
+static lv_obj_t *s_modal_rows[MODEL_STORE_MAX_FILES] = {};
+static lv_obj_t *s_modal_row_labels[MODEL_STORE_MAX_FILES] = {};
+static ModalFileRow *s_modal_files = nullptr;
 static int s_modal_file_count = 0;
+static uint32_t s_modal_shown_gen = 0;
+static bool s_modal_rescan_pending = false;
 
 /* Settings / Telemetry Modal widgets */
 static lv_obj_t *s_settings_backdrop = nullptr;
@@ -100,12 +119,21 @@ static lv_obj_t *s_usb_ch_btn = nullptr;
 static lv_obj_t *s_usb_ch_lbl = nullptr;
 
 static bool s_syncing_controls = false;
+static int s_cached_gate_en = 1;
+static float s_cached_gate_rel_ms = 120.0f;
+static int s_cached_eq_en = 1;
 static int s_last_bypass = -1;
 static int s_last_gate_en = -1;
 static int s_last_gate_state = -1;
 static int s_last_eq_en = -1;
 static int s_last_usb_ch = -1;
-static char s_last_sd_text[64] = "";
+static char s_last_fps_text[24] = "";
+static uint32_t s_render_frame_cnt = 0;
+static int64_t s_fps_window_start_us = 0;
+static uint32_t s_current_fps = 0;
+static bool s_fps_valid = false;
+static bool s_fps_self_redraw = false;
+static char s_last_telemetry_text[192] = "";
 static char s_last_in_route_text[32] = "";
 static uint32_t s_last_in_route_border = 0;
 static uint32_t s_last_in_route_bg = 0;
@@ -137,6 +165,38 @@ static lv_color_t seg_on_color(int idx)
     return lv_color_hex(0x2EA8FF);
 }
 
+static void on_meter_draw(lv_event_t *e)
+{
+    MeterColumn *m = static_cast<MeterColumn *>(lv_event_get_user_data(e));
+    lv_obj_t *box_obj = lv_event_get_current_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    if (m == nullptr || box_obj == nullptr || layer == nullptr) {
+        return;
+    }
+
+    lv_area_t box = {};
+    lv_obj_get_coords(box_obj, &box);
+
+    lv_draw_rect_dsc_t dsc;
+    lv_draw_rect_dsc_init(&dsc);
+    dsc.bg_opa = LV_OPA_COVER;
+    dsc.radius = 3;
+    dsc.border_width = 0;
+
+    const lv_color_t off_c = lv_color_hex(0x1A222E);
+    const int32_t x1 = box.x1 + kMeterPadX;
+    const int32_t x2 = x1 + kMeterSegW - 1;
+
+    /* top_i = 0 is segment 23 (0 dB); top_i = 23 is segment 0 (-60 dB). */
+    for (int top_i = 0; top_i < kMeterSegments; ++top_i) {
+        const int idx = (kMeterSegments - 1) - top_i;
+        const int32_t y1 = box.y1 + kMeterPadY + top_i * kMeterSegPitch;
+        const lv_area_t seg_area = {x1, y1, x2, y1 + kMeterSegH - 1};
+        dsc.bg_color = (idx < m->lit) ? seg_on_color(idx) : off_c;
+        lv_draw_rect(layer, &dsc, &seg_area);
+    }
+}
+
 static void build_meter_column(lv_obj_t *parent, int x, const char *title, MeterColumn *out)
 {
     lv_obj_t *col = lv_obj_create(parent);
@@ -161,33 +221,21 @@ static void build_meter_column(lv_obj_t *parent, int x, const char *title, Meter
     lv_obj_t *led_box = lv_obj_create(col);
     lv_obj_set_size(led_box, 44, 488);
     lv_obj_set_scrollable(led_box, false);
+    lv_obj_set_clickable(led_box, false);
     lv_obj_set_style_bg_color(led_box, lv_color_hex(0x0D0F13), 0);
     lv_obj_set_style_bg_opa(led_box, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(led_box, 0, 0);
     lv_obj_set_style_radius(led_box, 8, 0);
-    lv_obj_set_style_pad_all(led_box, 5, 0);
-    lv_obj_set_style_pad_row(led_box, 4, 0);
-    lv_obj_set_flex_flow(led_box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(led_box, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-    /* Create top-to-bottom so segs[kMeterSegments - 1] is 0 dB and segs[0] is -60 dB. */
-    for (int top_i = 0; top_i < kMeterSegments; top_i++) {
-        const int idx = (kMeterSegments - 1) - top_i;
-        lv_obj_t *seg = lv_obj_create(led_box);
-        lv_obj_set_size(seg, 32, 15);
-        lv_obj_set_scrollable(seg, false);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(0x1A222E), 0);
-        lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 3, 0);
-        out->segs[idx] = seg;
-    }
+    lv_obj_set_style_pad_all(led_box, 0, 0);
+    lv_obj_add_event_cb(led_box, on_meter_draw, LV_EVENT_DRAW_MAIN_END, out);
 
     lv_obj_t *db = lv_label_create(col);
     lv_label_set_text(db, "-inf");
     lv_obj_set_style_text_font(db, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(db, lv_color_hex(0x8A94A6), 0);
+    out->led_box = led_box;
     out->db_label = db;
+    out->lit = 0;
     out->last_lit = -1;
     out->last_db_tenths = -9999;
 }
@@ -205,12 +253,29 @@ static void update_meter(MeterColumn *m, float db)
         }
     }
 
-    if (lit != m->last_lit) {
-        for (int i = 0; i < kMeterSegments; i++) {
-            const lv_color_t c = (i < lit) ? seg_on_color(i) : lv_color_hex(0x1A222E);
-            lv_obj_set_style_bg_color(m->segs[i], c, 0);
-        }
+    if (lit != m->last_lit && m->led_box != nullptr) {
+        const int prev = m->last_lit;
+        m->lit = lit;
         m->last_lit = lit;
+        if (prev < 0) {
+            lv_obj_invalidate(m->led_box);
+        } else {
+            const int lo_idx = (lit < prev) ? lit : prev;
+            const int hi_idx = ((lit > prev) ? lit : prev) - 1;
+            if (hi_idx >= lo_idx) {
+                lv_area_t box = {};
+                lv_obj_get_coords(m->led_box, &box);
+                const int top_first = (kMeterSegments - 1) - hi_idx;
+                const int top_last = (kMeterSegments - 1) - lo_idx;
+                const lv_area_t dirty = {
+                    box.x1 + kMeterPadX,
+                    box.y1 + kMeterPadY + top_first * kMeterSegPitch,
+                    box.x1 + kMeterPadX + kMeterSegW - 1,
+                    box.y1 + kMeterPadY + top_last * kMeterSegPitch + kMeterSegH - 1,
+                };
+                lv_obj_invalidate_area(m->led_box, &dirty);
+            }
+        }
     }
 
     const int tenths = db <= -90.0f ? -1000 : static_cast<int>(lroundf(db * 10.0f));
@@ -248,7 +313,7 @@ static void sync_knob_from_value(KnobWidget *kw, float val)
     if (kw == nullptr || kw->arc == nullptr || kw->step_tenths <= 0) {
         return;
     }
-    if (lv_obj_has_state(kw->arc, LV_STATE_PRESSED)) {
+    if (lv_obj_has_state(kw->arc, LV_STATE_PRESSED) || kw->cap_dragging) {
         return;
     }
     const int tenths = static_cast<int>(lroundf(val * 10.0f));
@@ -278,22 +343,17 @@ static void apply_thresh_tenths(int tenths)
     s_thresh_knob.last_tenths = tenths;
     format_knob_value(&s_thresh_knob, tenths);
     const float db = static_cast<float>(tenths) * 0.1f;
-
-    audio_task_stats st = {};
-    audio_task_copy_stats(&st);
-    audio_task_set_gate(st.gate_enabled, db, st.gate_release_ms);
-    dsp_settings_UpdateGate(st.gate_enabled, db, st.gate_release_ms);
+    audio_task_set_gate(s_cached_gate_en, db, s_cached_gate_rel_ms);
+    dsp_settings_UpdateGate(s_cached_gate_en, db, s_cached_gate_rel_ms);
 }
 
 static void push_eq_from_knobs(void)
 {
-    audio_task_stats st = {};
-    audio_task_copy_stats(&st);
     const float bass = static_cast<float>(s_bass_knob.last_tenths) * 0.1f;
     const float mid = static_cast<float>(s_mid_knob.last_tenths) * 0.1f;
     const float treble = static_cast<float>(s_treble_knob.last_tenths) * 0.1f;
-    audio_task_set_eq(st.eq_enabled, bass, mid, treble);
-    dsp_settings_UpdateEq(st.eq_enabled, bass, mid, treble);
+    audio_task_set_eq(s_cached_eq_en, bass, mid, treble);
+    dsp_settings_UpdateEq(s_cached_eq_en, bass, mid, treble);
 }
 
 static void apply_bass_tenths(int tenths)
@@ -371,6 +431,85 @@ static void on_knob_tap_target_clicked(lv_event_t *e)
     }
 }
 
+static void on_knob_cap_pressed(lv_event_t *e)
+{
+    KnobWidget *kw = static_cast<KnobWidget *>(lv_event_get_user_data(e));
+    if (kw == nullptr || kw->arc == nullptr) {
+        return;
+    }
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == nullptr) {
+        return;
+    }
+    lv_point_t pt = {};
+    lv_indev_get_point(indev, &pt);
+    kw->drag_start_y = pt.y;
+    kw->drag_start_step = static_cast<int>(lv_arc_get_value(kw->arc));
+    kw->cap_dragging = false;
+    kw->suppress_click = false;
+}
+
+static void on_knob_cap_pressing(lv_event_t *e)
+{
+    KnobWidget *kw = static_cast<KnobWidget *>(lv_event_get_user_data(e));
+    if (kw == nullptr || kw->arc == nullptr || kw->apply_tenths == nullptr) {
+        return;
+    }
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == nullptr) {
+        return;
+    }
+    lv_point_t pt = {};
+    lv_indev_get_point(indev, &pt);
+    const int32_t dy = kw->drag_start_y - pt.y; /* Upward drag turns knob clockwise */
+    if (!kw->cap_dragging && std::abs(dy) >= 4) {
+        kw->cap_dragging = true;
+        kw->suppress_click = true;
+        kw->last_tap_ms = 0;
+    }
+    if (!kw->cap_dragging) {
+        return;
+    }
+
+    constexpr int32_t kFullSweepPx = 150;
+    const int32_t span = kw->max_step - kw->min_step;
+    const int32_t numer = dy * span + ((dy >= 0) ? (kFullSweepPx / 2) : -(kFullSweepPx / 2));
+    int next_step = kw->drag_start_step + static_cast<int>(numer / kFullSweepPx);
+    if (next_step < kw->min_step) {
+        next_step = kw->min_step;
+    } else if (next_step > kw->max_step) {
+        next_step = kw->max_step;
+    }
+
+    if (next_step != static_cast<int>(lv_arc_get_value(kw->arc))) {
+        s_syncing_controls = true;
+        lv_arc_set_value(kw->arc, next_step);
+        s_syncing_controls = false;
+        kw->apply_tenths(next_step * kw->step_tenths);
+    }
+}
+
+static void on_knob_cap_released(lv_event_t *e)
+{
+    KnobWidget *kw = static_cast<KnobWidget *>(lv_event_get_user_data(e));
+    if (kw != nullptr) {
+        kw->cap_dragging = false;
+    }
+}
+
+static void on_knob_cap_clicked(lv_event_t *e)
+{
+    KnobWidget *kw = static_cast<KnobWidget *>(lv_event_get_user_data(e));
+    if (kw == nullptr) {
+        return;
+    }
+    if (kw->suppress_click) {
+        kw->suppress_click = false;
+        return;
+    }
+    on_knob_tap_target_clicked(e);
+}
+
 static void on_gate_switch_changed(lv_event_t *e)
 {
     if (s_syncing_controls) {
@@ -379,11 +518,11 @@ static void on_gate_switch_changed(lv_event_t *e)
     lv_obj_t *sw = lv_event_get_target_obj(e);
     const int enabled = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0;
     s_last_gate_en = enabled;
+    s_cached_gate_en = enabled;
 
-    audio_task_stats st = {};
-    audio_task_copy_stats(&st);
-    audio_task_set_gate(enabled, st.gate_threshold_db, st.gate_release_ms);
-    dsp_settings_UpdateGate(enabled, st.gate_threshold_db, st.gate_release_ms);
+    const float thr_db = static_cast<float>(s_thresh_knob.last_tenths) * 0.1f;
+    audio_task_set_gate(enabled, thr_db, s_cached_gate_rel_ms);
+    dsp_settings_UpdateGate(enabled, thr_db, s_cached_gate_rel_ms);
 }
 
 static void update_eq_state_badge(int enabled)
@@ -408,12 +547,9 @@ static void on_eq_switch_changed(lv_event_t *e)
     lv_obj_t *sw = lv_event_get_target_obj(e);
     const int enabled = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0;
     s_last_eq_en = enabled;
+    s_cached_eq_en = enabled;
     update_eq_state_badge(enabled);
-
-    audio_task_stats st = {};
-    audio_task_copy_stats(&st);
-    audio_task_set_eq(enabled, st.eq_bass, st.eq_mid, st.eq_treble);
-    dsp_settings_UpdateEq(enabled, st.eq_bass, st.eq_mid, st.eq_treble);
+    push_eq_from_knobs();
 }
 
 static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, int min_step, int max_step,
@@ -434,6 +570,7 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_arc_set_rotation(arc, 135);
     lv_arc_set_bg_angles(arc, 0, 270);
     lv_arc_set_range(arc, min_step, max_step);
+    lv_arc_set_change_rate(arc, 3600);
     lv_arc_set_value(arc, init_step);
     lv_obj_set_ext_click_area(arc, 10);
 
@@ -451,7 +588,7 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_obj_add_event_cb(arc, on_knob_arc_changed, LV_EVENT_VALUE_CHANGED, out);
     lv_obj_add_event_cb(arc, on_knob_arc_double_clicked, LV_EVENT_DOUBLE_CLICKED, out);
 
-    /* Matte-black rotary cap inside the halo (double-tap resets knob to default) */
+    /* Matte-black rotary cap inside the halo (vertical drag adjusts knob; double-tap resets to default) */
     lv_obj_t *cap = lv_obj_create(cell);
     lv_obj_set_size(cap, 68, 68);
     lv_obj_align(cap, LV_ALIGN_TOP_MID, 0, 17);
@@ -463,7 +600,11 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
     lv_obj_set_style_border_color(cap, lv_color_hex(0x2D3646), 0);
     lv_obj_set_style_border_width(cap, 2, 0);
     lv_obj_set_style_radius(cap, LV_RADIUS_CIRCLE, 0);
-    lv_obj_add_event_cb(cap, on_knob_tap_target_clicked, LV_EVENT_CLICKED, out);
+    lv_obj_add_event_cb(cap, on_knob_cap_pressed, LV_EVENT_PRESSED, out);
+    lv_obj_add_event_cb(cap, on_knob_cap_pressing, LV_EVENT_PRESSING, out);
+    lv_obj_add_event_cb(cap, on_knob_cap_released, LV_EVENT_RELEASED, out);
+    lv_obj_add_event_cb(cap, on_knob_cap_released, LV_EVENT_PRESS_LOST, out);
+    lv_obj_add_event_cb(cap, on_knob_cap_clicked, LV_EVENT_CLICKED, out);
 
     /* Label hit zone so double-tapping the title or readout also resets to default */
     lv_obj_t *lbl_hit = lv_obj_create(cell);
@@ -489,11 +630,17 @@ static void build_rotary_knob(lv_obj_t *parent, int x_offset, const char *name, 
 
     out->arc = arc;
     out->val_label = val;
+    out->min_step = min_step;
+    out->max_step = max_step;
     out->default_step = default_step;
     out->step_tenths = step_tenths;
     out->is_dial = is_dial;
     out->last_tenths = init_step * step_tenths;
     out->last_tap_ms = 0;
+    out->drag_start_y = 0;
+    out->drag_start_step = init_step;
+    out->cap_dragging = false;
+    out->suppress_click = false;
     out->apply_tenths = apply_fn;
     format_knob_value(out, out->last_tenths);
 }
@@ -525,10 +672,55 @@ static void on_bypass_clicked(lv_event_t *e)
     apply_bypass_visual(next);
 }
 
-static void on_sd_clicked(lv_event_t *e)
+static void on_disp_render_ready(lv_event_t *e)
 {
     (void)e;
-    sdcard_request_refresh();
+    s_render_frame_cnt++;
+}
+
+static void sync_fps_label(void)
+{
+    if (!s_fps_valid || s_fps_lbl == nullptr) {
+        return;
+    }
+    char fps_txt[24];
+    snprintf(fps_txt, sizeof(fps_txt), "FPS: %" PRIu32, s_current_fps);
+    if (strcmp(fps_txt, s_last_fps_text) != 0) {
+        snprintf(s_last_fps_text, sizeof(s_last_fps_text), "%s", fps_txt);
+        lv_label_set_text(s_fps_lbl, fps_txt);
+        s_fps_self_redraw = true;
+    }
+}
+
+static void sample_fps_window(bool modal_open)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if (s_fps_window_start_us == 0) {
+        s_fps_window_start_us = now_us;
+        s_render_frame_cnt = 0;
+        return;
+    }
+    const int64_t elapsed_us = now_us - s_fps_window_start_us;
+    if (elapsed_us < 1000000LL) {
+        return;
+    }
+
+    uint32_t frames = s_render_frame_cnt;
+    s_render_frame_cnt = 0;
+    s_fps_window_start_us = now_us;
+
+    if (frames == 1u && s_fps_self_redraw) {
+        frames = 0u;
+    }
+    s_fps_self_redraw = false;
+
+    s_current_fps = static_cast<uint32_t>(
+        (static_cast<int64_t>(frames) * 1000000LL + (elapsed_us / 2)) / elapsed_us);
+    s_fps_valid = true;
+
+    if (!modal_open) {
+        sync_fps_label();
+    }
 }
 
 static double compute_active_latency_ms(const audio_task_stats &stats, const uac_audio_status_t &uac)
@@ -722,13 +914,14 @@ static void close_browser_modal(void)
 {
     if (s_modal_backdrop != nullptr) {
         lv_obj_set_hidden(s_modal_backdrop, true);
+        s_tick_div = 0;
     }
 }
 
 static void on_modal_item_clicked(lv_event_t *e)
 {
     const intptr_t idx = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
-    if (idx >= 0 && idx < s_modal_file_count) {
+    if (s_modal_files != nullptr && idx >= 0 && idx < s_modal_file_count) {
         if (s_browser_mode == BrowserMode::Nam) {
             (void)model_store_request_load(s_modal_files[idx]);
         } else {
@@ -740,12 +933,59 @@ static void on_modal_item_clicked(lv_event_t *e)
     close_browser_modal();
 }
 
+static void ensure_modal_row_slot(int idx)
+{
+    if (idx < 0 || idx >= MODEL_STORE_MAX_FILES || s_modal_list == nullptr || s_modal_rows[idx] != nullptr) {
+        return;
+    }
+
+    lv_obj_t *row = lv_button_create(s_modal_list);
+    lv_obj_set_size(row, 668, 50);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x10141C), 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(0x252D3C), 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_radius(row, 10, 0);
+    lv_obj_set_style_shadow_width(row, 0, 0);
+    lv_obj_set_style_pad_hor(row, 14, 0);
+    lv_obj_add_event_cb(row, on_modal_item_clicked, LV_EVENT_CLICKED,
+                        reinterpret_cast<void *>(static_cast<intptr_t>(idx)));
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_obj_set_width(lbl, 636);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xD8E2F0), 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+
+    s_modal_rows[idx] = row;
+    s_modal_row_labels[idx] = lbl;
+}
+
+static void hide_all_modal_rows_from(int start_idx)
+{
+    for (int i = start_idx; i < MODEL_STORE_MAX_FILES; ++i) {
+        if (s_modal_rows[i] != nullptr) {
+            lv_obj_set_hidden(s_modal_rows[i], true);
+        }
+    }
+}
+
 static void populate_browser_modal(void)
 {
     if (s_modal_list == nullptr) {
         return;
     }
-    lv_obj_clean(s_modal_list);
+    if (s_modal_files == nullptr) {
+        void *p = heap_caps_calloc(MODEL_STORE_MAX_FILES, sizeof(ModalFileRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p == nullptr) {
+            p = heap_caps_calloc(MODEL_STORE_MAX_FILES, sizeof(ModalFileRow), MALLOC_CAP_8BIT);
+        }
+        s_modal_files = static_cast<ModalFileRow *>(p);
+        if (s_modal_files == nullptr) {
+            return;
+        }
+    }
 
     const bool is_nam = (s_browser_mode == BrowserMode::Nam);
     if (s_modal_hdr_label != nullptr) {
@@ -756,31 +996,54 @@ static void populate_browser_modal(void)
     static_assert(MODEL_STORE_NAME_MAX == IR_STORE_NAME_MAX, "Filename max mismatch");
     static_assert(MODEL_STORE_MAX_FILES == IR_STORE_MAX_FILES, "Max files mismatch");
 
-    s_modal_file_count = is_nam ? model_store_scan_files(s_modal_files, MODEL_STORE_MAX_FILES)
-                                : ir_store_scan_files(s_modal_files, IR_STORE_MAX_FILES);
-    sdcard_request_refresh();
+    uint32_t cat_gen = 0;
+    s_modal_file_count = is_nam ? model_store_get_cached_files(s_modal_files, MODEL_STORE_MAX_FILES, &cat_gen)
+                                : ir_store_get_cached_files(s_modal_files, IR_STORE_MAX_FILES, &cat_gen);
+    s_modal_shown_gen = cat_gen;
+
+    if (s_modal_empty_label == nullptr) {
+        s_modal_empty_label = lv_label_create(s_modal_list);
+        lv_obj_set_style_text_font(s_modal_empty_label, &lv_font_montserrat_16, 0);
+    }
+
+    if (s_modal_file_count == -2) {
+        hide_all_modal_rows_from(0);
+        s_modal_rescan_pending = true;
+        sdcard_request_refresh();
+        lv_label_set_text(s_modal_count_label, "Scanning...");
+        lv_label_set_text(s_modal_empty_label, "Scanning /sdcard directory...");
+        lv_obj_set_style_text_color(s_modal_empty_label, lv_color_hex(0x8CCBFF), 0);
+        lv_obj_set_hidden(s_modal_empty_label, false);
+        return;
+    }
 
     if (s_modal_file_count < 0) {
-        lv_label_set_text(s_modal_count_label, "SD absent");
-        lv_obj_t *empty = lv_label_create(s_modal_list);
-        lv_label_set_text(empty, "MicroSD card not detected. Insert FAT32 card and tap Rescan.");
-        lv_obj_set_style_text_font(empty, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(empty, lv_color_hex(0xFF7A7A), 0);
+        hide_all_modal_rows_from(0);
+        lv_label_set_text(s_modal_count_label, s_modal_rescan_pending ? "Scanning..." : "SD absent");
+        lv_label_set_text(s_modal_empty_label, "MicroSD card not detected. Insert FAT32 card and tap Rescan.");
+        lv_obj_set_style_text_color(s_modal_empty_label, lv_color_hex(0xFF7A7A), 0);
+        lv_obj_set_hidden(s_modal_empty_label, false);
         return;
     }
 
     char cnt_buf[32];
-    snprintf(cnt_buf, sizeof(cnt_buf), "%d file%s", s_modal_file_count, s_modal_file_count == 1 ? "" : "s");
+    if (s_modal_rescan_pending) {
+        snprintf(cnt_buf, sizeof(cnt_buf), "Scanning...");
+    } else {
+        snprintf(cnt_buf, sizeof(cnt_buf), "%d file%s", s_modal_file_count, s_modal_file_count == 1 ? "" : "s");
+    }
     lv_label_set_text(s_modal_count_label, cnt_buf);
 
     if (s_modal_file_count == 0) {
-        lv_obj_t *empty = lv_label_create(s_modal_list);
-        lv_label_set_text(empty, is_nam ? "No .nam or .namb files found in /sdcard root."
-                                        : "No .wav Cabinet IR files found in /sdcard root.");
-        lv_obj_set_style_text_font(empty, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(empty, lv_color_hex(0x8A94A6), 0);
+        hide_all_modal_rows_from(0);
+        lv_label_set_text(s_modal_empty_label, is_nam ? "No .nam or .namb files found in /sdcard root."
+                                                      : "No .wav Cabinet IR files found in /sdcard root.");
+        lv_obj_set_style_text_color(s_modal_empty_label, lv_color_hex(0x8A94A6), 0);
+        lv_obj_set_hidden(s_modal_empty_label, false);
         return;
     }
+
+    lv_obj_set_hidden(s_modal_empty_label, true);
 
     char active_name[MODEL_STORE_NAME_MAX + 1] = "";
     bool has_active = false;
@@ -796,28 +1059,33 @@ static void populate_browser_modal(void)
         snprintf(active_name, sizeof(active_name), "%s", cur.name);
     }
 
+    lv_obj_t *active_row = nullptr;
     for (int i = 0; i < s_modal_file_count; ++i) {
-        const bool active = has_active && (strcasecmp(active_name, s_modal_files[i]) == 0);
-        lv_obj_t *row = lv_button_create(s_modal_list);
-        lv_obj_set_size(row, 668, 50);
-        lv_obj_set_style_bg_color(row, active ? lv_color_hex(0x163452) : lv_color_hex(0x10141C), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(row, active ? lv_color_hex(0x2EA8FF) : lv_color_hex(0x252D3C), 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_radius(row, 10, 0);
-        lv_obj_set_style_shadow_width(row, 0, 0);
-        lv_obj_set_style_pad_hor(row, 14, 0);
-        lv_obj_add_event_cb(row, on_modal_item_clicked, LV_EVENT_CLICKED,
-                            reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        ensure_modal_row_slot(i);
+        lv_obj_t *row = s_modal_rows[i];
+        lv_obj_t *lbl = s_modal_row_labels[i];
+        if (row == nullptr || lbl == nullptr) {
+            continue;
+        }
 
-        lv_obj_t *lbl = lv_label_create(row);
+        const bool active = has_active && (strcasecmp(active_name, s_modal_files[i]) == 0);
+        lv_obj_set_style_bg_color(row, active ? lv_color_hex(0x163452) : lv_color_hex(0x10141C), 0);
+        lv_obj_set_style_border_color(row, active ? lv_color_hex(0x2EA8FF) : lv_color_hex(0x252D3C), 0);
         lv_label_set_text_fmt(lbl, "%s  %s", active ? LV_SYMBOL_OK : (is_nam ? LV_SYMBOL_AUDIO : LV_SYMBOL_VOLUME_MAX),
                               s_modal_files[i]);
-        lv_obj_set_width(lbl, 636);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
         lv_obj_set_style_text_color(lbl, active ? lv_color_hex(0xFFFFFF) : lv_color_hex(0xD8E2F0), 0);
-        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_hidden(row, false);
+        if (active) {
+            active_row = row;
+        }
+    }
+    hide_all_modal_rows_from(s_modal_file_count);
+
+    lv_obj_update_layout(s_modal_list);
+    if (active_row != nullptr) {
+        lv_obj_scroll_to_view(active_row, LV_ANIM_OFF);
+    } else {
+        lv_obj_scroll_to_y(s_modal_list, 0, LV_ANIM_OFF);
     }
 }
 
@@ -828,6 +1096,7 @@ static void on_nam_browse_clicked(lv_event_t *e)
         return;
     }
     s_browser_mode = BrowserMode::Nam;
+    s_modal_rescan_pending = false;
     populate_browser_modal();
     lv_obj_set_hidden(s_modal_backdrop, false);
 }
@@ -839,6 +1108,7 @@ static void on_ir_browse_clicked(lv_event_t *e)
         return;
     }
     s_browser_mode = BrowserMode::Ir;
+    s_modal_rescan_pending = false;
     populate_browser_modal();
     lv_obj_set_hidden(s_modal_backdrop, false);
 }
@@ -846,7 +1116,11 @@ static void on_ir_browse_clicked(lv_event_t *e)
 static void on_modal_rescan_clicked(lv_event_t *e)
 {
     (void)e;
-    populate_browser_modal();
+    s_modal_rescan_pending = true;
+    if (s_modal_count_label != nullptr) {
+        lv_label_set_text(s_modal_count_label, "Scanning...");
+    }
+    sdcard_request_refresh();
 }
 
 static void on_modal_close_clicked(lv_event_t *e)
@@ -1255,6 +1529,7 @@ static void close_settings_modal(void)
 {
     if (s_settings_backdrop != nullptr) {
         lv_obj_set_hidden(s_settings_backdrop, true);
+        s_tick_div = 0;
     }
 }
 
@@ -1285,6 +1560,35 @@ static void ui_timer_cb(lv_timer_t *timer)
     (void)timer;
     audio_task_stats stats = {};
     audio_task_copy_stats(&stats);
+
+    s_cached_gate_en = stats.gate_enabled;
+    s_cached_gate_rel_ms = stats.gate_release_ms;
+    s_cached_eq_en = stats.eq_enabled;
+
+    const bool browser_open = (s_modal_backdrop != nullptr) && !lv_obj_is_hidden(s_modal_backdrop);
+    const bool settings_open = (s_settings_backdrop != nullptr) && !lv_obj_is_hidden(s_settings_backdrop);
+    sample_fps_window(browser_open || settings_open);
+    if (browser_open || settings_open) {
+        s_tick_div++;
+        if (browser_open) {
+            const uint32_t cur_gen = (s_browser_mode == BrowserMode::Nam) ? model_store_get_catalog_gen()
+                                                                          : ir_store_get_catalog_gen();
+            sdcard_status_t sd = {};
+            sdcard_get_cached_status(&sd);
+            if (cur_gen != s_modal_shown_gen || (s_modal_rescan_pending && !sd.probing)) {
+                s_modal_rescan_pending = false;
+                populate_browser_modal();
+            }
+        }
+        if (settings_open && (s_tick_div % 5u) == 1u) {
+            if (s_usb_ch_lbl != nullptr && stats.usb_in_ch != s_last_usb_ch) {
+                s_last_usb_ch = stats.usb_in_ch;
+                lv_label_set_text_fmt(s_usb_ch_lbl, "USB In: Ch %d", stats.usb_in_ch);
+            }
+            update_settings_modal_text(stats);
+        }
+        return;
+    }
 
     update_meter(&s_in_meter, stats.input_peak_db);
     update_meter(&s_out_meter, stats.output_peak_db);
@@ -1335,41 +1639,19 @@ static void ui_timer_cb(lv_timer_t *timer)
         update_route_pills(stats, uac);
         update_nam_bar_state(stats);
         update_ir_bar_state(stats);
-        update_settings_modal_text(stats);
-
-        sdcard_status_t sd = {};
-        sdcard_get_cached_status(&sd);
-        char sd_buf[64];
-        if (sd.probing) {
-            snprintf(sd_buf, sizeof(sd_buf), "SD: Scanning...");
-        } else if (sd.mounted) {
-            const double gb = static_cast<double>(sd.total_bytes) / (1024.0 * 1024.0 * 1024.0);
-            if (gb >= 1.0) {
-                snprintf(sd_buf, sizeof(sd_buf), "SD: %.1fG (%lu)", gb,
-                         static_cast<unsigned long>(sd.file_count));
-            } else {
-                snprintf(sd_buf, sizeof(sd_buf), "SD: %.0fM (%lu)",
-                         static_cast<double>(sd.total_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long>(sd.file_count));
-            }
-        } else {
-            snprintf(sd_buf, sizeof(sd_buf), "SD: Absent");
-        }
-        if (strcmp(sd_buf, s_last_sd_text) != 0) {
-            snprintf(s_last_sd_text, sizeof(s_last_sd_text), "%s", sd_buf);
-            lv_label_set_text(s_sd_label, sd_buf);
-            lv_obj_set_style_border_color(s_sd_btn,
-                                          sd.mounted ? lv_color_hex(0x2EA8FF) : lv_color_hex(0x323A4A), 0);
-        }
+        sync_fps_label();
 
         char tel[192];
         const unsigned long usb_uo = static_cast<unsigned long>(uac.rx.underruns + uac.rx.overruns +
                                                                 uac.tx.underruns + uac.tx.overruns);
         snprintf(tel, sizeof(tel),
-                 "NAM Played: %lu  |  Missed: %lu  |  IO Err: %lu  |  USB U/O: %lu  |  CPU0: %d%%  CPU1: %d%%",
-                 static_cast<unsigned long>(stats.nam_played), static_cast<unsigned long>(stats.missed),
-                 static_cast<unsigned long>(stats.io_errors), usb_uo, stats.cpu0_busy_pct, stats.cpu1_busy_pct);
-        lv_label_set_text(s_telemetry_label, tel);
+                 "Missed: %lu  |  IO Err: %lu  |  USB U/O: %lu  |  CPU0: %d%%  CPU1: %d%%",
+                 static_cast<unsigned long>(stats.missed), static_cast<unsigned long>(stats.io_errors), usb_uo,
+                 stats.cpu0_busy_pct, stats.cpu1_busy_pct);
+        if (strcmp(tel, s_last_telemetry_text) != 0) {
+            snprintf(s_last_telemetry_text, sizeof(s_last_telemetry_text), "%s", tel);
+            lv_label_set_text(s_telemetry_label, tel);
+        }
     }
 }
 
@@ -1724,6 +2006,9 @@ void ui_init(lv_display_t *disp)
 
     audio_task_stats init_st = {};
     audio_task_copy_stats(&init_st);
+    s_cached_gate_en = init_st.gate_enabled;
+    s_cached_gate_rel_ms = init_st.gate_release_ms;
+    s_cached_eq_en = init_st.eq_enabled;
 
     lv_obj_t *scr = lv_display_get_screen_active(disp);
     lv_obj_set_scrollable(scr, false);
@@ -1754,26 +2039,9 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_border_width(header, 0, 0);
     lv_obj_set_style_pad_all(header, 0, 0);
 
-    s_sd_btn = lv_button_create(header);
-    lv_obj_set_size(s_sd_btn, 180, 38);
-    lv_obj_align(s_sd_btn, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_set_style_bg_color(s_sd_btn, lv_color_hex(0x101318), 0);
-    lv_obj_set_style_bg_opa(s_sd_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_sd_btn, lv_color_hex(0x323A4A), 0);
-    lv_obj_set_style_border_width(s_sd_btn, 1, 0);
-    lv_obj_set_style_radius(s_sd_btn, 10, 0);
-    lv_obj_set_style_shadow_width(s_sd_btn, 0, 0);
-    lv_obj_add_event_cb(s_sd_btn, on_sd_clicked, LV_EVENT_CLICKED, nullptr);
-
-    s_sd_label = lv_label_create(s_sd_btn);
-    lv_label_set_text(s_sd_label, "SD: Scanning...");
-    lv_obj_set_style_text_font(s_sd_label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_sd_label, lv_color_hex(0xD8E2F0), 0);
-    lv_obj_center(s_sd_label);
-
     s_in_route_btn = lv_button_create(header);
-    lv_obj_set_size(s_in_route_btn, 114, 38);
-    lv_obj_align(s_in_route_btn, LV_ALIGN_LEFT_MID, 188, 0);
+    lv_obj_set_size(s_in_route_btn, 120, 38);
+    lv_obj_align(s_in_route_btn, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_bg_color(s_in_route_btn, lv_color_hex(0x101318), 0);
     lv_obj_set_style_bg_opa(s_in_route_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_in_route_btn, lv_color_hex(0x2EA8FF), 0);
@@ -1788,6 +2056,24 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_color(s_in_route_lbl, lv_color_hex(0xD8E2F0), 0);
     lv_obj_center(s_in_route_lbl);
 
+    lv_obj_t *fps_pill = lv_obj_create(header);
+    lv_obj_set_size(fps_pill, 96, 38);
+    lv_obj_align(fps_pill, LV_ALIGN_LEFT_MID, 128, 0);
+    lv_obj_set_scrollable(fps_pill, false);
+    lv_obj_set_clickable(fps_pill, false);
+    lv_obj_set_style_bg_color(fps_pill, lv_color_hex(0x101318), 0);
+    lv_obj_set_style_bg_opa(fps_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(fps_pill, lv_color_hex(0x252B37), 0);
+    lv_obj_set_style_border_width(fps_pill, 1, 0);
+    lv_obj_set_style_radius(fps_pill, 10, 0);
+    lv_obj_set_style_pad_all(fps_pill, 0, 0);
+
+    s_fps_lbl = lv_label_create(fps_pill);
+    lv_label_set_text(s_fps_lbl, "FPS: --");
+    lv_obj_set_style_text_font(s_fps_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_fps_lbl, lv_color_hex(0x8A94A6), 0);
+    lv_obj_center(s_fps_lbl);
+
     lv_obj_t *title = lv_label_create(header);
     lv_label_set_text(title, "ESP-NAM");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
@@ -1795,9 +2081,27 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_letter_space(title, 5, 0);
     lv_obj_align(title, LV_ALIGN_CENTER, -6, 0);
 
+    lv_obj_t *rate_pill = lv_obj_create(header);
+    lv_obj_set_size(rate_pill, 132, 38);
+    lv_obj_align(rate_pill, LV_ALIGN_RIGHT_MID, -180, 0);
+    lv_obj_set_scrollable(rate_pill, false);
+    lv_obj_set_clickable(rate_pill, false);
+    lv_obj_set_style_bg_color(rate_pill, lv_color_hex(0x101318), 0);
+    lv_obj_set_style_bg_opa(rate_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(rate_pill, lv_color_hex(0x252B37), 0);
+    lv_obj_set_style_border_width(rate_pill, 1, 0);
+    lv_obj_set_style_radius(rate_pill, 10, 0);
+    lv_obj_set_style_pad_all(rate_pill, 0, 0);
+
+    s_rate_lbl = lv_label_create(rate_pill);
+    lv_label_set_text(s_rate_lbl, "48k | 3.27 ms");
+    lv_obj_set_style_text_font(s_rate_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_rate_lbl, lv_color_hex(0x8A94A6), 0);
+    lv_obj_center(s_rate_lbl);
+
     s_out_route_btn = lv_button_create(header);
     lv_obj_set_size(s_out_route_btn, 120, 38);
-    lv_obj_align(s_out_route_btn, LV_ALIGN_RIGHT_MID, -192, 0);
+    lv_obj_align(s_out_route_btn, LV_ALIGN_RIGHT_MID, -52, 0);
     lv_obj_set_style_bg_color(s_out_route_btn, lv_color_hex(0x101318), 0);
     lv_obj_set_style_bg_opa(s_out_route_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_out_route_btn, lv_color_hex(0x2EA8FF), 0);
@@ -1811,22 +2115,6 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_font(s_out_route_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_out_route_lbl, lv_color_hex(0xD8E2F0), 0);
     lv_obj_center(s_out_route_lbl);
-
-    lv_obj_t *rate_pill = lv_obj_create(header);
-    lv_obj_set_size(rate_pill, 132, 38);
-    lv_obj_align(rate_pill, LV_ALIGN_RIGHT_MID, -52, 0);
-    lv_obj_set_scrollable(rate_pill, false);
-    lv_obj_set_style_bg_color(rate_pill, lv_color_hex(0x101318), 0);
-    lv_obj_set_style_bg_opa(rate_pill, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(rate_pill, lv_color_hex(0x252B37), 0);
-    lv_obj_set_style_border_width(rate_pill, 1, 0);
-    lv_obj_set_style_radius(rate_pill, 10, 0);
-
-    s_rate_lbl = lv_label_create(rate_pill);
-    lv_label_set_text(s_rate_lbl, "48k | 3.27 ms");
-    lv_obj_set_style_text_font(s_rate_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_rate_lbl, lv_color_hex(0x8A94A6), 0);
-    lv_obj_center(s_rate_lbl);
 
     lv_obj_t *gear_btn = create_bar_icon_btn(header, 44, 38, LV_SYMBOL_SETTINGS, on_settings_open_clicked);
     lv_obj_align(gear_btn, LV_ALIGN_RIGHT_MID, 0, 0);
@@ -1953,7 +2241,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_align(s_model_detail_label, LV_ALIGN_BOTTOM_MID, 0, -28);
 
     s_telemetry_label = lv_label_create(well);
-    lv_label_set_text(s_telemetry_label, "NAM Played: 0   |   Missed: 0   |   IO Err: 0   |   CPU0: 0%   CPU1: 0%");
+    lv_label_set_text(s_telemetry_label, "Missed: 0  |  IO Err: 0  |  USB U/O: 0  |  CPU0: 0%  CPU1: 0%");
     lv_obj_set_style_text_font(s_telemetry_label, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_telemetry_label, lv_color_hex(0x7E899B), 0);
     lv_obj_align(s_telemetry_label, LV_ALIGN_BOTTOM_MID, 0, -4);
@@ -1962,6 +2250,14 @@ void ui_init(lv_display_t *disp)
     build_ir_selector_bar(rack);
     build_nam_browser_modal(scr);
     build_settings_modal(scr);
+
+    s_render_frame_cnt = 0;
+    s_fps_window_start_us = esp_timer_get_time();
+    s_current_fps = 0;
+    s_fps_valid = false;
+    s_fps_self_redraw = false;
+    snprintf(s_last_fps_text, sizeof(s_last_fps_text), "FPS: --");
+    lv_display_add_event_cb(disp, on_disp_render_ready, LV_EVENT_RENDER_READY, nullptr);
 
     apply_bypass_visual(init_st.bypass);
     uac_audio_status_t init_uac = {};

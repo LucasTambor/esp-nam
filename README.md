@@ -10,7 +10,7 @@ Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) 
 - **Multi-architecture `NAM Core` support.** 3-channel `A2-Lite` / `Nano`, `LSTM`, `ConvNet`, and `Linear` captures execute natively in IEEE `float32` via upstream `NeuralAmpModelerCore` (`3ch` `A2-Lite` runs in `0.62 ms` across both cores).
 - **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Loads `16/24/32-bit PCM` and `32-bit float` RIFF/WAVE cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
 - **Complete studio signal chain.** Pre-amp envelope **Noise Gate** + **Input Gain** -> **NAM Amp** -> **Cabinet IR** -> **3-Band `esp_ae_eq` Tone Stack** (`Bass` `100 Hz`, `Middle` `800 Hz`, `Treble` `3.2 kHz`) -> `-18 dBFS` loudness normalization + **Output Trim**, with automatic debounced NVS persistence.
-- **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with double-tap reset, 24-segment `IN`/`OUT` peak meters, touch-scrollable `/sdcard` model and IR browsers, instant `8ch PIE` / `3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
+- **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with cap/halo drag and double-tap reset, 24-segment `IN`/`OUT` peak meters, outer `IN`/`OUT` route toggles with live `FPS` and latency pills, circular-scrolling model/IR selector bars with touch-scrollable `/sdcard` browsers, instant `8ch PIE` / `3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
 
 ---
 
@@ -119,11 +119,11 @@ flowchart LR
 ### Touchscreen Interface (`1024x600`)
 
 - **Header Bar**:
-  - **Top-Left `SD` Badge**: Displays mounted card capacity and root file count; tap to rescan `/sdcard`.
-  - **`IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: 1-tap dynamic input and output routing toggles (persisted in NVS). Color-coded blue for `I2S`, green for active streaming `USB` (including `C1`/`C2` channel badge on stereo USB inputs), and amber (`USB --`) while waiting for a USB audio device.
-  - **Top-Right Rate Pill & Settings Gear**: Displays live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) and opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active engine (`NAM-P4 PIE` vs `NAM Core Float`), `.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
+  - **Outer `IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: 1-tap dynamic input and output routing toggles (persisted in NVS), positioned adjacent to the `IN` and `OUT` peak meters. Color-coded blue for `I2S`, green for active streaming `USB` (including `C1`/`C2` channel badge on stereo USB inputs), and amber (`USB --`) while waiting for a USB audio device.
+  - **Inner `FPS` & `48k | xx ms` Telemetry Pills**: Display live LVGL rendered frame rate (`FPS: xx`) on the left and live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) on the right, flanking the center `ESP-NAM` title.
+  - **Top-Right Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active engine (`NAM-P4 PIE` vs `NAM Core Float`), `.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
 - **24-Segment `IN` and `OUT` Peak Meters**: Left and right vertical LED bar meters (`-60.0` to `0.0 dBFS`) with live numeric dBFS readouts updated at `30 Hz`.
-- **Six Rotary Halo Knobs** (drag to adjust; **double-tap** any knob cap or label to reset to default; automatically saved to NVS after `400 ms` idle):
+- **Six Rotary Halo Knobs** (drag vertically on the center cap or circularly around the outer halo; **double-tap** any knob cap, halo, or label to reset to default; automatically saved to NVS after `400 ms` idle):
   - **`Input`** (`-20.0` to `+20.0 dB`, `0.5 dB` steps, default `0.0 dB`): Pre-amp input drive.
   - **`Threshold`** (`-80.0` to `-20.0 dB`, `0.5 dB` steps, default `-60.0 dB`): Pre-amp noise gate open threshold (`6 dB` close hysteresis, `30 ms` hold, `120 ms` exponential release).
   - **`Bass`** (`0.0` to `10.0`, `0.1` steps, default `5.0` = `0.0 dB`): `100 Hz` Low-Shelf (`-12.0` to `+12.0 dB`, `Q = 0.707`).
@@ -135,11 +135,11 @@ flowchart LR
   - **`EQ` Switch**: Enables/disables the post-cabinet 3-band `esp_ae_eq` tone stack (`ON` / `OFF`) with click-free biquad state reset.
   - **`ACTIVE CHAIN` / `BYPASS: ON (DRY)` Button**: Toggles between dry digital I2S passthrough and the active `Gate -> NAM -> Cab IR -> EQ -> Output` chain. Automatically engages `ACTIVE CHAIN` when a model is loaded.
 - **`NAM` Model Selector Bar** (upper footer bar):
-  - **Folder Button / Model Name**: Opens a touch-scrollable `/sdcard` browser for `.nam` and `.namb` files with `Rescan`.
+  - **Folder Button / Model Name**: Circularly scrolls long capture names and opens a touch-scrollable `/sdcard` browser for `.nam` and `.namb` files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `/sdcard` captures or unload the active model (`nam/model` in NVS).
   - **Right `P4 PIE 8ch` / `A2 3ch LITE` Pill**: On Tone3000 v0.7 `SlimmableContainer` captures, tap to switch live between 8-channel `NAM-P4 PIE` (`slim 1.0`, default) and 3-channel float `A2-Lite` (`slim 0.0`).
 - **`CAB` Impulse Response Selector Bar** (lower footer bar):
-  - **Folder Button / `Select IR...` Field**: Opens the touch-scrollable `/sdcard` browser for `.wav` cabinet IR files with `Rescan`.
+  - **Folder Button / `Select IR...` Field**: Circularly scrolls long IR filenames and opens the touch-scrollable `/sdcard` browser for `.wav` cabinet IR files with `Rescan`.
   - **`<` / `>` / `X` Buttons**: Step previous/next across sorted `.wav` files or unload the active IR (`nam/ir` in NVS).
   - **Right `TAPS` / `IR ON` (`IR MUTED`) Pill**: Shows active tap count (`<= 1,024` taps) and sample-rate conversion badge (e.g. `44k->48k` or `96k->48k`); tap to A/B mute or enable the cabinet IR without unloading it (`nam/ir_en` in NVS).
 
@@ -205,7 +205,7 @@ If `sdkconfig.defaults` was modified, run `idf.py fullclean` before `idf.py set-
 
 ```text
 main/
-  main.cpp              Boot sequence, NVS + M144 + audio + SD + HMI + console startup
+  main.cpp              Boot sequence, NVS + M144 + audio + HMI + SD + console startup
   board_audio.{h,c}     J1 I2S_NUM_0 pin map, I2C_NUM_1 175 ns HW glitch filter, hw_bypass
   audio_task.{h,cpp}    Dual-core real-time pipeline (Core 0 prio 19 + Core 1 prio 22), Gate, EQ, Trim
   model_store.{h,cpp}   Async .nam/.namb loader, NAM-P4 PIE auto-dispatch, .p4cache I/O, NVS nam/model
@@ -215,8 +215,8 @@ main/
   usb_audio.{h,c}       USB Host OTG_HS + UAC 1.0 FreeRTOS event and streaming worker tasks (Core 0)
   console.{h,cpp}       USB Serial/JTAG REPL commands and telemetry formatting
   hmi/
-    display_init.{h,c}  EK79007 1024x600 MIPI-DSI + GT911 touch registration (DOUBLE_PARTIAL, 0x5D/0x14)
-    ui.{h,cpp}          ESP-NAM LVGL v9 interface, I/O route pills, /sdcard modals, and Telemetry modal
+    display_init.{h,c}  EK79007 1024x600 MIPI-DSI TRIPLE_PARTIAL + 100 Hz async GT911 touch poller (0x5D/0x14)
+    ui.{h,cpp}          ESP-NAM LVGL v9 interface, I/O route & FPS/latency pills, /sdcard modals, and Telemetry modal
 components/
   nam/                  Compiles upstream NeuralAmpModelerCore (WHOLE_ARCHIVE ConfigParserRegistry)
   namb/                 .namb binary loader + dual-core 3-channel A2LiteP4Model in L2MEM/IRAM

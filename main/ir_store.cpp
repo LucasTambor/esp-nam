@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <string>
 #include <strings.h>
 #include <sys/stat.h>
@@ -36,10 +37,36 @@ enum class IrReqKind : uint8_t {
     StepDelta,
 };
 
+using IrFileRow = char[IR_STORE_NAME_MAX + 1];
+
+static IrFileRow *alloc_ir_file_table(void)
+{
+    void *p = heap_caps_calloc(IR_STORE_MAX_FILES, sizeof(IrFileRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) {
+        p = heap_caps_calloc(IR_STORE_MAX_FILES, sizeof(IrFileRow), MALLOC_CAP_8BIT);
+    }
+    return static_cast<IrFileRow *>(p);
+}
+
+struct IrHeapDeleter {
+    void operator()(IrFileRow *p) const
+    {
+        if (p != nullptr) {
+            heap_caps_free(p);
+        }
+    }
+};
+
+using TempIrFiles = std::unique_ptr<IrFileRow[], IrHeapDeleter>;
+
 static SemaphoreHandle_t s_lock = nullptr;
+static SemaphoreHandle_t s_catalog_lock = nullptr;
 static TaskHandle_t s_worker_task = nullptr;
 static cab_ir_t *s_live_ir = nullptr;
 static ir_store_info_t s_info = {};
+static IrFileRow *s_catalog_files = nullptr;
+static int s_catalog_count = -2;
+static uint32_t s_catalog_gen = 0;
 
 static IrReqKind s_req_kind = IrReqKind::None;
 static char s_req_name[IR_STORE_NAME_MAX + 1] = "";
@@ -49,6 +76,12 @@ static uint32_t s_done_seq = 0;
 
 static void ensure_lock(void)
 {
+    if (s_catalog_lock == nullptr) {
+        s_catalog_lock = xSemaphoreCreateMutex();
+    }
+    if (s_catalog_files == nullptr) {
+        s_catalog_files = alloc_ir_file_table();
+    }
     if (s_lock == nullptr) {
         s_lock = xSemaphoreCreateMutex();
         std::snprintf(s_info.name, sizeof(s_info.name), "none");
@@ -103,12 +136,15 @@ static bool nvs_read_ir(char *out, size_t out_len)
 
 int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files)
 {
+    ensure_lock();
     if (sdcard_mount() != ESP_OK) {
+        ir_store_mark_sd_absent();
         return -1;
     }
 
     DIR *dir = opendir(BSP_SD_MOUNT_POINT);
     if (dir == nullptr) {
+        ir_store_mark_sd_absent();
         return -1;
     }
 
@@ -118,10 +154,15 @@ int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files)
         if (!valid_wav_filename(entry->d_name)) {
             continue;
         }
-        const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
-        struct stat st = {};
-        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (entry->d_type == DT_DIR) {
             continue;
+        }
+        if (entry->d_type == DT_UNKNOWN) {
+            const std::string full = std::string(BSP_SD_MOUNT_POINT) + "/" + entry->d_name;
+            struct stat st = {};
+            if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                continue;
+            }
         }
         found.emplace_back(entry->d_name);
     }
@@ -131,13 +172,59 @@ int ir_store_scan_files(char names[][IR_STORE_NAME_MAX + 1], int max_files)
         return strcasecmp(a.c_str(), b.c_str()) < 0;
     });
 
-    const int count = std::min(static_cast<int>(found.size()), max_files);
-    if (names != nullptr) {
-        for (int i = 0; i < count; ++i) {
+    const int cat_count = std::min(static_cast<int>(found.size()), IR_STORE_MAX_FILES);
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    if (s_catalog_files != nullptr) {
+        for (int i = 0; i < cat_count; ++i) {
+            std::snprintf(s_catalog_files[i], IR_STORE_NAME_MAX + 1, "%s", found[static_cast<size_t>(i)].c_str());
+        }
+    }
+    s_catalog_count = cat_count;
+    s_catalog_gen++;
+    xSemaphoreGive(s_catalog_lock);
+
+    const int out_cnt = (names != nullptr && max_files > 0) ? std::min(cat_count, max_files) : cat_count;
+    if (names != nullptr && max_files > 0) {
+        for (int i = 0; i < out_cnt; ++i) {
             std::snprintf(names[i], IR_STORE_NAME_MAX + 1, "%s", found[static_cast<size_t>(i)].c_str());
         }
     }
-    return count;
+    return out_cnt;
+}
+
+int ir_store_get_cached_files(char names[][IR_STORE_NAME_MAX + 1], int max_files, uint32_t *out_gen)
+{
+    ensure_lock();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    const int count = s_catalog_count;
+    if (out_gen != nullptr) {
+        *out_gen = s_catalog_gen;
+    }
+    int out_cnt = count;
+    if (count > 0 && names != nullptr && max_files > 0 && s_catalog_files != nullptr) {
+        out_cnt = std::min(count, max_files);
+        std::memcpy(names, s_catalog_files, static_cast<size_t>(out_cnt) * sizeof(IrFileRow));
+    }
+    xSemaphoreGive(s_catalog_lock);
+    return out_cnt;
+}
+
+uint32_t ir_store_get_catalog_gen(void)
+{
+    ensure_lock();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    const uint32_t gen = s_catalog_gen;
+    xSemaphoreGive(s_catalog_lock);
+    return gen;
+}
+
+void ir_store_mark_sd_absent(void)
+{
+    ensure_lock();
+    xSemaphoreTake(s_catalog_lock, portMAX_DELAY);
+    s_catalog_count = -1;
+    s_catalog_gen++;
+    xSemaphoreGive(s_catalog_lock);
 }
 
 static void apply_cleared_ir(bool update_nvs, bool is_error, const char *err_msg)
@@ -287,8 +374,14 @@ static void perform_load_ir(const char *name, bool clear_nvs_on_missing)
 
 static void perform_step_ir(int delta)
 {
-    static char files[IR_STORE_MAX_FILES][IR_STORE_NAME_MAX + 1];
-    const int count = ir_store_scan_files(files, IR_STORE_MAX_FILES);
+    TempIrFiles files(alloc_ir_file_table());
+    if (!files) {
+        return;
+    }
+    int count = ir_store_get_cached_files(files.get(), IR_STORE_MAX_FILES, nullptr);
+    if (count < 0) {
+        count = ir_store_scan_files(files.get(), IR_STORE_MAX_FILES);
+    }
     if (count <= 0) {
         apply_cleared_ir(false, count < 0, count < 0 ? "SD card not mounted" : "No .wav files on /sdcard");
         return;
@@ -475,8 +568,11 @@ static void wait_ir_worker_seq(uint32_t wait_seq, uint32_t timeout_ms)
 
 int ir_store_list(void)
 {
-    static char files[IR_STORE_MAX_FILES][IR_STORE_NAME_MAX + 1];
-    const int count = ir_store_scan_files(files, IR_STORE_MAX_FILES);
+    TempIrFiles files(alloc_ir_file_table());
+    if (!files) {
+        return 1;
+    }
+    const int count = ir_store_scan_files(files.get(), IR_STORE_MAX_FILES);
     if (count < 0) {
         std::printf("sd card absent\n");
         return 1;
@@ -548,8 +644,11 @@ int ir_store_load(const char *name)
 
     if (all_digits) {
         const long idx = std::strtol(name, nullptr, 10);
-        static char files[IR_STORE_MAX_FILES][IR_STORE_NAME_MAX + 1];
-        const int count = ir_store_scan_files(files, IR_STORE_MAX_FILES);
+        TempIrFiles files(alloc_ir_file_table());
+        if (!files) {
+            return 1;
+        }
+        const int count = ir_store_scan_files(files.get(), IR_STORE_MAX_FILES);
         if (count < 0) {
             std::printf("sd card absent\n");
             return 1;
