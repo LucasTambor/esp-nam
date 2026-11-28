@@ -119,7 +119,7 @@ flowchart LR
 
 - **Header Bar**:
   - **Outer `IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: 1-tap dynamic input and output routing toggles (persisted in NVS), positioned adjacent to the `IN` and `OUT` peak meters. Color-coded blue for `I2S`, green for active streaming `USB` (including `C1`/`C2` channel badge on stereo USB inputs), and amber (`USB --`) while waiting for a USB audio device.
-  - **Inner `FPS` & `48k | xx ms` Telemetry Pills**: Display live LVGL rendered frame rate (`FPS: xx`) on the left and live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) on the right, flanking the center `ESP-NAM` title.
+  - **Inner `xx fps | xx% | xx%` & `48k | xx ms` Telemetry Pills**: Display live LVGL rendered frame rate and dual-core CPU load (`xx fps | xx% | xx%` for `CPU0` and `CPU1`) on the left and live round-trip latency for the active route (`3.27 ms` on `I2S->I2S`) on the right, flanking the center `ESP-NAM` title.
   - **Top-Right Settings Gear**: Opens the **Engine & Telemetry Modal**, showing active I/O routing, enumerated `UAC 1.0` RX/TX devices (`VID:PID`, bit depth, channels, ring fill, underruns/overruns), a **`USB In: Ch 1 / Ch 2`** toggle button, active `NAM-RISCV PIE` engine (`3ch` / `8ch`), `.p4cache` / `.lite.p4cache` status, Cabinet IR taps, EQ gains, silicon cycle/time telemetry, free `L2MEM` DMA / Hex PSRAM, and **`Reset Stats`**.
 - **24-Segment `IN` and `OUT` Peak Meters**: Left and right vertical LED bar meters (`-60.0` to `0.0 dBFS`) with live numeric dBFS readouts updated at `30 Hz`.
 - **Six Rotary Halo Knobs** (drag vertically on the center cap or circularly around the outer halo; **double-tap** any knob cap, halo, or label to reset to default; automatically saved to NVS after `400 ms` idle):

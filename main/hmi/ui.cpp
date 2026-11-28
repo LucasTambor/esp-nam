@@ -138,7 +138,7 @@ static int s_last_gate_en = -1;
 static int s_last_gate_state = -1;
 static int s_last_eq_en = -1;
 static int s_last_usb_ch = -1;
-static char s_last_fps_text[24] = "";
+static char s_last_fps_text[32] = "";
 static uint32_t s_render_frame_cnt = 0;
 static int64_t s_fps_window_start_us = 0;
 static uint32_t s_current_fps = 0;
@@ -715,21 +715,27 @@ static void on_disp_render_ready(lv_event_t *e)
     s_render_frame_cnt++;
 }
 
-static void sync_fps_label(void)
+static void sync_fps_label(const audio_task_stats &stats, bool from_fps_window)
 {
-    if (!s_fps_valid || s_fps_lbl == nullptr) {
+    if (s_fps_lbl == nullptr) {
         return;
     }
-    char fps_txt[24];
-    snprintf(fps_txt, sizeof(fps_txt), "FPS: %" PRIu32, s_current_fps);
+    char fps_txt[32];
+    if (s_fps_valid) {
+        snprintf(fps_txt, sizeof(fps_txt), "%" PRIu32 " fps | %d%% | %d%%",
+                 s_current_fps, stats.cpu0_busy_pct, stats.cpu1_busy_pct);
+    } else {
+        snprintf(fps_txt, sizeof(fps_txt), "-- fps | %d%% | %d%%",
+                 stats.cpu0_busy_pct, stats.cpu1_busy_pct);
+    }
     if (strcmp(fps_txt, s_last_fps_text) != 0) {
         snprintf(s_last_fps_text, sizeof(s_last_fps_text), "%s", fps_txt);
         lv_label_set_text(s_fps_lbl, fps_txt);
-        s_fps_self_redraw = true;
+        s_fps_self_redraw = from_fps_window;
     }
 }
 
-static void sample_fps_window(bool modal_open)
+static void sample_fps_window(const audio_task_stats &stats, bool modal_open)
 {
     const int64_t now_us = esp_timer_get_time();
     if (s_fps_window_start_us == 0) {
@@ -756,7 +762,7 @@ static void sample_fps_window(bool modal_open)
     s_fps_valid = true;
 
     if (!modal_open) {
-        sync_fps_label();
+        sync_fps_label(stats, true);
     }
 }
 
@@ -1692,7 +1698,7 @@ static void ui_timer_cb(lv_timer_t *timer)
 
     const bool browser_open = (s_modal_backdrop != nullptr) && !lv_obj_is_hidden(s_modal_backdrop);
     const bool settings_open = (s_settings_backdrop != nullptr) && !lv_obj_is_hidden(s_settings_backdrop);
-    sample_fps_window(browser_open || settings_open);
+    sample_fps_window(stats, browser_open || settings_open);
     if (browser_open || settings_open) {
         s_tick_div++;
         if (browser_open) {
@@ -1776,15 +1782,14 @@ static void ui_timer_cb(lv_timer_t *timer)
 #ifdef CONFIG_ESP_NAM_CAB_IR
         update_ir_bar_state(stats);
 #endif
-        sync_fps_label();
+        sync_fps_label(stats, false);
 
         char tel[192];
         const unsigned long usb_uo = static_cast<unsigned long>(uac.rx.underruns + uac.rx.overruns +
                                                                 uac.tx.underruns + uac.tx.overruns);
         snprintf(tel, sizeof(tel),
-                 "Missed: %lu  |  IO Err: %lu  |  USB U/O: %lu  |  CPU0: %d%%  CPU1: %d%%",
-                 static_cast<unsigned long>(stats.missed), static_cast<unsigned long>(stats.io_errors), usb_uo,
-                 stats.cpu0_busy_pct, stats.cpu1_busy_pct);
+                 "Missed: %lu  |  IO Err: %lu  |  USB U/O: %lu",
+                 static_cast<unsigned long>(stats.missed), static_cast<unsigned long>(stats.io_errors), usb_uo);
         if (strcmp(tel, s_last_telemetry_text) != 0) {
             snprintf(s_last_telemetry_text, sizeof(s_last_telemetry_text), "%s", tel);
             lv_label_set_text(s_telemetry_label, tel);
@@ -2207,7 +2212,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_center(s_in_route_lbl);
 
     lv_obj_t *fps_pill = lv_obj_create(header);
-    lv_obj_set_size(fps_pill, 96, 38);
+    lv_obj_set_size(fps_pill, 160, 38);
     lv_obj_align(fps_pill, LV_ALIGN_LEFT_MID, 128, 0);
     lv_obj_set_scrollable(fps_pill, false);
     lv_obj_set_clickable(fps_pill, false);
@@ -2218,8 +2223,12 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_radius(fps_pill, 10, 0);
     lv_obj_set_style_pad_all(fps_pill, 0, 0);
 
+    char init_fps_txt[32];
+    snprintf(init_fps_txt, sizeof(init_fps_txt), "-- fps | %d%% | %d%%",
+             init_st.cpu0_busy_pct, init_st.cpu1_busy_pct);
+
     s_fps_lbl = lv_label_create(fps_pill);
-    lv_label_set_text(s_fps_lbl, "FPS: --");
+    lv_label_set_text(s_fps_lbl, init_fps_txt);
     lv_obj_set_style_text_font(s_fps_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_fps_lbl, lv_color_hex(0x8A94A6), 0);
     lv_obj_center(s_fps_lbl);
@@ -2229,7 +2238,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xF2F6FA), 0);
     lv_obj_set_style_text_letter_space(title, 5, 0);
-    lv_obj_align(title, LV_ALIGN_CENTER, -6, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, -12, 0);
 
     lv_obj_t *rate_pill = lv_obj_create(header);
     lv_obj_set_size(rate_pill, 132, 38);
@@ -2415,7 +2424,7 @@ void ui_init(lv_display_t *disp)
     lv_obj_align(s_model_detail_label, LV_ALIGN_BOTTOM_MID, 0, -28);
 
     s_telemetry_label = lv_label_create(well);
-    lv_label_set_text(s_telemetry_label, "Missed: 0  |  IO Err: 0  |  USB U/O: 0  |  CPU0: 0%  CPU1: 0%");
+    lv_label_set_text(s_telemetry_label, "Missed: 0  |  IO Err: 0  |  USB U/O: 0");
     lv_obj_set_style_text_font(s_telemetry_label, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_telemetry_label, lv_color_hex(0x7E899B), 0);
     lv_obj_align(s_telemetry_label, LV_ALIGN_BOTTOM_MID, 0, -4);
@@ -2432,7 +2441,7 @@ void ui_init(lv_display_t *disp)
     s_current_fps = 0;
     s_fps_valid = false;
     s_fps_self_redraw = false;
-    snprintf(s_last_fps_text, sizeof(s_last_fps_text), "FPS: --");
+    snprintf(s_last_fps_text, sizeof(s_last_fps_text), "%s", init_fps_txt);
     lv_display_add_event_cb(disp, on_disp_render_ready, LV_EVENT_RENDER_READY, nullptr);
 
     apply_bypass_visual(init_st.bypass);
