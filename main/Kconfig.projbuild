@@ -3,13 +3,14 @@ menu "ESP-NAM Configuration"
     menu "Peripheral & Interface Features"
 
         config ESP_NAM_UI
-            bool "Display & LVGL Touchscreen UI"
+            bool "Display & ESP-GSP Touchscreen UI"
             depends on IDF_TARGET_ESP32P4
             default y
             help
-                1024x600 MIPI-DSI LVGL v9 HMI (main/hmi/*) and GT911 async touch
-                poller. Disable for headless pedal or benchmark builds to free
-                ~3.6 MB PSRAM, 28 KiB HP L2MEM, and 2 FreeRTOS tasks.
+                1024x600 MIPI-DSI ESP-GSP AOT-compiled RGB565 HMI (main/hmi/*,
+                scenes/*), esp_display_present TRIPLE_PARTIAL presenter, and GT911
+                async touch poller. Disable for headless pedal or benchmark builds
+                to free ~3.6 MB PSRAM, 28 KiB HP L2MEM, and UI tasks.
 
         config ESP_NAM_CONSOLE
             bool "Interactive Serial Console (nam> REPL)"

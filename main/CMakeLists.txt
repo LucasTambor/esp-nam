@@ -28,6 +28,7 @@ endif()
 if(CONFIG_ESP_NAM_UI)
     list(APPEND main_srcs
         "hmi/display_init.c"
+        "hmi/ui_core.c"
         "hmi/ui.cpp"
     )
 endif()
@@ -42,8 +43,6 @@ set(main_reqs
     uac_audio
     console
     espressif__esp_codec_dev
-    espressif__esp_lvgl_adapter
-    lvgl__lvgl
     fatfs
     sdmmc
     vfs
@@ -52,6 +51,12 @@ set(main_reqs
     esp_hw_support
     esp_hal_i2c
 )
+
+if(CONFIG_ESP_NAM_UI)
+    list(APPEND main_reqs
+        espressif__esp-gsp
+    )
+endif()
 
 if(IDF_TARGET STREQUAL "esp32p4")
     list(APPEND main_reqs
@@ -66,3 +71,9 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES ${main_reqs}
 )
+
+if(CONFIG_ESP_NAM_UI)
+    gsp_add_bundle(${COMPONENT_LIB}
+        COMPONENTS_DIR "../scenes/components"
+    )
+endif()

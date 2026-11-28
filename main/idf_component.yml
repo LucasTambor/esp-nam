@@ -1,10 +1,12 @@
 dependencies:
-  idf: ">=5.5.3"
+  idf: ">=6.0"
   espressif/esp-dsp: "^1.8.2"
   espressif/esp_audio_effects: "^1.4.5"
   espressif/esp_codec_dev: "~1.5"
-  lvgl/lvgl: "^9.6.0~1"
-  espressif/esp_lvgl_adapter: "^0.8.0"
+  espressif/esp-gsp:
+    version: "^1.10.4"
+    rules:
+      - if: "target in [esp32p4]"
   espressif/esp32_p4_function_ev_board_noglib:
     version: "5.2.*"
     rules:

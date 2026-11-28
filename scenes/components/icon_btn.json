@@ -1,0 +1,37 @@
+{
+  "params": [
+    "btn_w",
+    "btn_h",
+    "icon_path",
+    "icon_size",
+    "callback"
+  ],
+  "objects": [
+    {
+      "type": "button",
+      "x": 0,
+      "y": 0,
+      "w": "$btn_w",
+      "h": "$btn_h",
+      "layout": "row",
+      "align_main": "center",
+      "align_cross": "center",
+      "bg_color": "#181E29",
+      "pressed_color": "#233852",
+      "border_color": "#2A3344",
+      "border_width": 1,
+      "radius": 10,
+      "callback": "$callback"
+    },
+    {
+      "type": "image",
+      "parent": 0,
+      "x": 0,
+      "y": 0,
+      "w": "$icon_size",
+      "h": "$icon_size",
+      "image": "$icon_path",
+      "fit": "contain"
+    }
+  ]
+}
