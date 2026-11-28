@@ -1,7 +1,14 @@
 idf_component_register(
-    SRCS "nam_amp.cpp"
-    INCLUDE_DIRS "include"
-    REQUIRES nam_riscv esp_hw_support espressif__esp-dsp
+    SRCS
+        "nam_amp.cpp"
+        "nam_amp_rt.cpp"
+    INCLUDE_DIRS
+        "include"
+    LDFRAGMENTS
+        "linker.lf"
+    REQUIRES
+        nam_riscv
+        esp_hw_support
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE NDEBUG)

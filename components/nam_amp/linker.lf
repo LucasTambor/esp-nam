@@ -1,0 +1,4 @@
+[mapping:nam_amp]
+archive: libnam_amp.a
+entries:
+    nam_amp_rt (noflash)

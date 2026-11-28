@@ -7,6 +7,7 @@ endif()
 idf_component_register(
     SRCS
         "nam_riscv_engine.cpp"
+        "nam_riscv_rt.cpp"
         "nam_riscv_json.cpp"
         "nam_riscv_namb.cpp"
         "pie_a2_kernels.S"
@@ -14,11 +15,12 @@ idf_component_register(
         "include"
     PRIV_INCLUDE_DIRS
         "."
+    LDFRAGMENTS
+        "linker.lf"
     REQUIRES
         esp_common
         soc
     PRIV_REQUIRES
-        espressif__esp-dsp
         heap
         log
 )

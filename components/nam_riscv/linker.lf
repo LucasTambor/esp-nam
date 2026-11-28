@@ -1,0 +1,4 @@
+[mapping:nam_riscv]
+archive: libnam_riscv.a
+entries:
+    nam_riscv_rt (noflash)
