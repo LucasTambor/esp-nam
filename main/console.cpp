@@ -296,31 +296,35 @@ static void print_audio_status(void)
                : "");
 
 #ifdef CONFIG_ESP_NAM_USB_AUDIO
-    printf("usb_host  %s\n", uac.initialized ? "ready (OTG_HS Type-A)" : "offline");
+    printf("usb_host  %s\n", uac.initialized ? "ready (OTG_HS Type-C/A, UAC 1.0 / 2.0 FS+HS)" : "offline");
 
     if (uac.rx.connected && uac.rx.format_supported) {
-        printf("usb_rx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
+        printf("usb_rx    connected (UAC %u.0 %s \"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
                " Hz, %u-bit/%uB, %uch, sel_ch=%d, streaming=%d, fill=%" PRIu32 "f, underruns=%" PRIu32
                ", overruns=%" PRIu32 ")\n",
+               uac.rx.uac_version ? uac.rx.uac_version : 1U, uac.rx.high_speed ? "HS" : "FS",
                uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num, uac.rx.alt_setting,
                uac.rx.sample_rate_hz, uac.rx.bit_resolution, uac.rx.subframe_size, uac.rx.channels, stats.usb_in_ch,
                uac.rx.streaming ? 1 : 0, uac.rx.ring_fill_frames, uac.rx.underruns, uac.rx.overruns);
     } else if (uac.rx.connected) {
-        printf("usb_rx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+        printf("usb_rx    unsupported (UAC %u.0 %s \"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+               uac.rx.uac_version ? uac.rx.uac_version : 1U, uac.rx.high_speed ? "HS" : "FS",
                uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.addr, uac.rx.iface_num);
     } else {
         printf("usb_rx    disconnected (sel_ch=%d)\n", stats.usb_in_ch);
     }
 
     if (uac.tx.connected && uac.tx.format_supported) {
-        printf("usb_tx    connected (\"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
+        printf("usb_tx    connected (UAC %u.0 %s \"%s\" %04x:%04x, addr=%u iface=%u alt=%u, %" PRIu32
                " Hz, %u-bit/%uB, %uch, vol=%d%%, streaming=%d, fill=%" PRIu32 "f, underruns=%" PRIu32
                ", overruns=%" PRIu32 ")\n",
+               uac.tx.uac_version ? uac.tx.uac_version : 1U, uac.tx.high_speed ? "HS" : "FS",
                uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num, uac.tx.alt_setting,
                uac.tx.sample_rate_hz, uac.tx.bit_resolution, uac.tx.subframe_size, uac.tx.channels, stats.usb_out_vol,
                uac.tx.streaming ? 1 : 0, uac.tx.ring_fill_frames, uac.tx.underruns, uac.tx.overruns);
     } else if (uac.tx.connected) {
-        printf("usb_tx    unsupported (\"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+        printf("usb_tx    unsupported (UAC %u.0 %s \"%s\" %04x:%04x, addr=%u iface=%u, no 48000 Hz 16/24/32-bit PCM alt)\n",
+               uac.tx.uac_version ? uac.tx.uac_version : 1U, uac.tx.high_speed ? "HS" : "FS",
                uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.addr, uac.tx.iface_num);
     } else {
         printf("usb_tx    disconnected (vol=%d%%)\n", stats.usb_out_vol);
@@ -517,6 +521,10 @@ static int cmd_stats(int argc, char **argv)
 #ifdef CONFIG_ESP_NAM_USB_AUDIO
     printf("usb_in_ch %d\n", stats.usb_in_ch);
     printf("usb_out_vol %d\n", stats.usb_out_vol);
+    printf("usb_rx_uac %u\n", uac.rx.connected ? uac.rx.uac_version : 0U);
+    printf("usb_tx_uac %u\n", uac.tx.connected ? uac.tx.uac_version : 0U);
+    printf("usb_rx_speed %s\n", uac.rx.connected ? (uac.rx.high_speed ? "hs" : "fs") : "none");
+    printf("usb_tx_speed %s\n", uac.tx.connected ? (uac.tx.high_speed ? "hs" : "fs") : "none");
     printf("usb_rx_conn %d\n", (uac.rx.connected && uac.rx.format_supported) ? 1 : 0);
     printf("usb_tx_conn %d\n", (uac.tx.connected && uac.tx.format_supported) ? 1 : 0);
     printf("usb_rx_streaming %d\n", uac.rx.streaming ? 1 : 0);

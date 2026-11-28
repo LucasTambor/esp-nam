@@ -30,6 +30,8 @@ typedef struct {
     bool connected;
     bool format_supported;
     bool streaming;
+    bool high_speed;
+    uint8_t uac_version;
     uint8_t addr;
     uint8_t iface_num;
     uint8_t alt_setting;
@@ -51,12 +53,13 @@ typedef struct {
     uac_audio_stream_info_t tx;
 } uac_audio_status_t;
 
-/* Initialize USB Host (OTG_HS), UAC 1.0 class driver, and lock-free L2MEM SPSC rings without spawning tasks. */
+/* Initialize USB Host (OTG_HS), UAC 1.0 + UAC 2.0 class drivers, and lock-free L2MEM SPSC rings without spawning tasks. */
 esp_err_t uac_audio_init(const uac_audio_config_t *cfg);
 
 /* Blocking event and I/O pump steps to be driven by application-owned FreeRTOS tasks. */
 esp_err_t uac_audio_poll_usb_host(TickType_t timeout);
 esp_err_t uac_audio_poll_uac_client(TickType_t timeout);
+esp_err_t uac_audio_poll_uac2_client(TickType_t timeout);
 void uac_audio_process_events(void);
 void uac_audio_step_rx(TickType_t timeout);
 void uac_audio_step_tx(TickType_t timeout);

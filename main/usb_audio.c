@@ -74,6 +74,17 @@ static void uac_cls_task(void *arg)
     vTaskDelete(NULL);
 }
 
+static void uac2_cls_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        if (uac_audio_poll_uac2_client(portMAX_DELAY) == ESP_FAIL) {
+            break;
+        }
+    }
+    vTaskDelete(NULL);
+}
+
 static void uac_mgr_task(void *arg)
 {
     (void)arg;
@@ -126,6 +137,7 @@ esp_err_t usb_audio_init(void)
 
     if (spawn_usb_task(usb_lib_task, "usb_lib", USB_LIB_STACK_SIZE, USB_LIB_TASK_PRIO, NULL) != pdPASS ||
         spawn_usb_task(uac_cls_task, "uac_cls", UAC_CLS_STACK_SIZE, UAC_CLS_TASK_PRIO, NULL) != pdPASS ||
+        spawn_usb_task(uac2_cls_task, "uac2_cls", UAC_CLS_STACK_SIZE, UAC_CLS_TASK_PRIO, NULL) != pdPASS ||
         spawn_usb_task(uac_rx_task, "uac_rx", UAC_IO_STACK_SIZE, UAC_IO_TASK_PRIO, NULL) != pdPASS ||
         spawn_usb_task(uac_tx_task, "uac_tx", UAC_IO_STACK_SIZE, UAC_IO_TASK_PRIO, NULL) != pdPASS) {
         ESP_LOGE(TAG, "USB audio worker task creation failed");

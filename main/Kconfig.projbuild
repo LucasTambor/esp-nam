@@ -38,13 +38,15 @@ menu "ESP-NAM Configuration"
                 headphone insertion status. Disable on standalone ES8388 boards.
 
         config ESP_NAM_USB_AUDIO
-            bool "USB Host Audio (UAC 1.0)"
+            bool "USB Host Audio (UAC 1.0 / UAC 2.0)"
             depends on SOC_USB_OTG_SUPPORTED
             default y
             help
-                Class-compliant USB Audio Class 1.0 full-duplex host streaming
-                (uac_audio), 5 USB worker tasks, and 8 KiB L2MEM SPSC drift-locked
-                rings. Automatically unavailable on SoCs without USB OTG Host.
+                Class-compliant USB Audio Class 1.0 and 2.0 full-duplex host
+                streaming across Full-Speed (1 ms) and High-Speed (125 us) USB
+                (uac_audio), 6 USB worker tasks (PSRAM stacks), and 8 KiB L2MEM
+                SPSC drift-locked rings. Automatically unavailable on SoCs
+                without USB OTG Host.
 
         config ESP_NAM_SDCARD
             bool "SD Card Storage (/sdcard)"

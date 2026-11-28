@@ -8,14 +8,14 @@ Engineering bug investigations and hardware bring-up root causes are recorded se
 
 ## System Overview
 
-ESP-NAM turns an **ESP32-P4X-Function-EV-Board** (`ESP32-P4` chip revision `v3.2`, two `400 MHz` 32-bit RISC-V HP cores with single-precision FPU and 128-bit `Xesppie` SIMD, `768 KB` internal HP `L2MEM` SRAM with `256 KB` L2 cache, `32 MB` `250 MHz` Hex PSRAM), an optional external **M5Stack Module Audio** (`SKU: M144`, Everest `ES8388` codec + `STM32G030F6P6` MCU), any class-compliant **USB Audio Class 1.0 (`UAC 1.0`) Interface** on the onboard **USB 2.0 Type-A (`OTG_HS`)** port, and a **7-inch `1024x600` MIPI-DSI Touchscreen** (`EK79007` + `GT911`) into a self-contained real-time neural guitar amp and cabinet processor.
+ESP-NAM turns an **ESP32-P4X-Function-EV-Board** (`ESP32-P4` chip revision `v3.2`, two `400 MHz` 32-bit RISC-V HP cores with single-precision FPU and 128-bit `Xesppie` SIMD, `768 KB` internal HP `L2MEM` SRAM with `256 KB` L2 cache, `32 MB` `250 MHz` Hex PSRAM), an optional external **M5Stack Module Audio** (`SKU: M144`, Everest `ES8388` codec + `STM32G030F6P6` MCU), any class-compliant **USB Audio Class 1.0 or 2.0 (`UAC 1.0` / `UAC 2.0`, Full-Speed or High-Speed) Interface** on the onboard **USB 2.0 Type-C / Type-A (`OTG_HS`)** port, and a **7-inch `1024x600` MIPI-DSI Touchscreen** (`EK79007` + `GT911`) into a self-contained real-time neural guitar amp and cabinet processor.
 
-Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` = `533,333` CPU cycles per block at `400 MHz`). Input and Output can be routed independently and dynamically at runtime between **`I2S` (`ES8388`)** and **`USB` (`UAC 1.0`, `16/24/32-bit` PCM)**, falling back automatically to `USB` when `ES8388` is absent. Every DSP stage — Noise Gate, 8-channel `A2-Full` or 3-channel `A2-Lite` `NAM-RISCV PIE` WaveNet, `1,024`-tap Cabinet IR FIR, and 3-band biquad EQ — completes synchronously within the **same** 64-frame period, achieving **`3.27 ms` total round-trip latency** on `I2S -> I2S` with zero external repository dependencies.
+Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` = `533,333` CPU cycles per block at `400 MHz`). Input and Output can be routed independently and dynamically at runtime between **`I2S` (`ES8388`)** and **`USB` (`UAC 1.0` / `UAC 2.0`, `16/24/32-bit` PCM)**, falling back automatically to `USB` when `ES8388` is absent. Every DSP stage — Noise Gate, 8-channel `A2-Full` or 3-channel `A2-Lite` `NAM-RISCV PIE` WaveNet, `1,024`-tap Cabinet IR FIR, and 3-band biquad EQ — completes synchronously within the **same** 64-frame period, achieving **`3.27 ms` total round-trip latency** on `I2S -> I2S` with zero external repository dependencies.
 
 ```mermaid
 flowchart LR
     guitar[TRS Guitar In] --> es8388["M144 ES8388 (0x10)"]
-    usbRx["USB UAC 1.0 RX (OTG_HS Type-A)"] --> uacLib["uac_audio: 16/24/32b + PI SPSC Rings"]
+    usbRx["USB UAC 1.0 / 2.0 RX (OTG_HS FS/HS)"] --> uacLib["uac_audio: 16/24/32b + PI SPSC Rings"]
     es8388 -->|"I2S0 RX 64f @ 48kHz"| stageA["audio_task: Router + Noise Gate (Core 0, prio 19)"]
     uacLib -->|"float32[64] @ 48kHz"| stageA
     stageA -->|"Same-period handoff"| stageB["nam_stage_b: NAM + Cab IR (Core 1 prio 22 + Core 0 slice)"]
@@ -23,7 +23,7 @@ flowchart LR
     postChain -->|"I2S0 TX Dual-Mono"| es8388
     postChain -->|"float32[64]"| uacLib
     es8388 --> phones["TRRS Headphones (180° sleeve-cancelled)"]
-    uacLib --> usbTx["USB UAC 1.0 TX (In-Phase L=R)"]
+    uacLib --> usbTx["USB UAC 1.0 / 2.0 TX (In-Phase L=R)"]
 
     sdSlot["SDMMC Slot 0 (/sdcard)"] <-->|".nam / .namb / .p4cache"| modelWorker["model_worker (Core 0, prio 3)"]
     sdSlot <-->|".wav"| irWorker["ir_worker (Core 0, prio 3)"]
@@ -62,7 +62,7 @@ flowchart LR
 | LCD RST | `J1` Pin 38 | `GPIO27` (`VDD_IO_0`) | LCD Adapter `J6` `RST_LCD` | `EK79007` panel reset |
 | MIPI-DSI | Onboard FPC | 2-lane DSI + `LDO_VO3` | LCD Adapter `J3` | `1024x600` @ 60 Hz RGB565 (`DMA2D`) |
 | MicroSD | Onboard Slot | `GPIO39..44` (`VDD_IO_5` / `LDO_VO4`) | SDMMC Slot 0 (4-bit) | FATFS mounted at `/sdcard` |
-| USB Host Audio | USB 2.0 Type-A | `pin49..50` (`OTG_HS` UTMI PHY) | `TPS2051C` (`500 mA` VBUS) | UAC 1.0 full-duplex audio (`48 kHz`, `16/24/32-bit`, hub-capable) |
+| USB Host Audio | USB 2.0 Type-C / A | `pin49..50` (`OTG_HS` UTMI PHY) | Shared `D+/D-` (`Type-A` has `500 mA` `TPS2051C` VBUS) | UAC 1.0 & UAC 2.0 full-duplex audio (`FS`/`HS`, `48 kHz`, `16/24/32-bit`, hub-capable) |
 | Console | USB Type-C | `GPIO24..25` (`FS_PHY1`) | USB Serial/JTAG | `/dev/ttyACM0` flash, logs, and `nam>` REPL |
 
 ### Pin Selection, Signal Integrity & Analog Feedback Cancellation
@@ -120,11 +120,11 @@ Two full-chain bypass paths are supported:
 | --- | --- | ---: | --- | --- |
 | `nam_stage_b` | Core 1 | `22` | `12 KiB` Internal | Primary DSP worker: `NAM` forward pass + `Cabinet IR` convolution (`[0..32)` slice + orchestration) |
 | `audio_task` | Core 0 | `19` | `8 KiB` Internal | `I2S_NUM_0` / `esp_timer` `48 kHz` block pacer, I/O router, Noise Gate, `[32..64)` slice helper, EQ, Trim |
-| `usb_lib` / `uac_cls` | Core 0 | `17` | `2 x 4 KiB` PSRAM | `OTG_HS` USB Host Library & UAC 1.0 isochronous URB completion/resubmission loops |
+| `usb_lib` / `uac_cls` / `uac2_cls` | Core 0 | `17` | `3 x 4 KiB` PSRAM | `OTG_HS` USB Host Library, UAC 1.0 & UAC 2.0 (`FS`/`HS`) isochronous URB completion/resubmission loops |
 | `uac_rx` / `uac_tx` | Core 0 | `16` | `2 x 6 KiB` PSRAM | `16/24/32-bit` PCM pack/unpack + `TX_DONE`/`RX_DONE` streaming pumps feeding `L2MEM` SPSC rings |
 | `esp_lv_adapter` | Any (`-1`) | `6` | `12 KiB` PSRAM | Inline LVGL v9 rendering (`LV_OS_NONE`, `TRIPLE_PARTIAL` `DMA2D`) + `30 Hz` UI sync timer |
 | `gt911_poll` | Core 0 | `6` | `3 KiB` PSRAM | `100 Hz` (`10 ms`) `GT911` `I2C1` poller with sub-frame tap latch feeding `custom_touch_read` |
-| `uac_mgr` | Core 0 | `4` | `6 KiB` PSRAM | Async UAC 1.0 enumeration, `48 kHz` alt selection, EP0 volume/mute control, hot-unplug teardown |
+| `uac_mgr` | Core 0 | `4` | `6 KiB` PSRAM | Async UAC 1.0 / 2.0 enumeration, `48 kHz` clock & alt selection, EP0 volume/mute, hot-unplug teardown |
 | `model_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
 | `ir_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.wav` decoding, `esp_ae_rate_cvt` resampling, passband normalization |
 | `sd_worker` | Core 0 | `3` | `6 KiB` PSRAM | Background SDMMC Slot 0 mount, capacity probe, and `O(N)` RAM file-catalog refresh |
@@ -152,11 +152,12 @@ Unlike multi-slot pipelines that introduce an extra `1.33 ms` block hop between 
 | **Total `I2S -> I2S` Latency** | — | **`3.27 ms`** | Verified in `stats` (`total_latency_ms 3.27`) |
 | **Hybrid / `USB -> USB` Latency** | — | **`~9.0 .. 19.3 ms`** | `2 ms` USB ISOC URBs (`CONFIG_UAC_NUM_PACKETS_PER_URB=2`) + `5.33 ms` (`256f`) PI drift-locked SPSC rings |
 
-### USB Host UAC 1.0 & Cross-Clock Synchronization (`components/uac_audio`)
+### USB Host UAC 1.0 / UAC 2.0 & Cross-Clock Synchronization (`components/uac_audio`)
 
-- **Dedicated `OTG_HS` PHY & Custom `DFIFO`**: Uses ESP32-P4's High-Speed UTMI controller (`pin49/50`, `1,024`-line = `4 KiB` hardware FIFO) with custom FIFO allocation (`rx = 384`, `nptx = 128`, `ptx = 384` lines -> `1,536 B` RX + `1,536 B` Periodic TX MPS capacity, exceeding the `1,023 B` Full-Speed isochronous maximum in both directions simultaneously) while `USB Serial/JTAG` (`GPIO24/25`) and `EK79007` LCD (`GPIO26/27`) operate without conflict.
-- **Format Negotiation & Full `float32` Precision**: Walks all alternate settings (`CONFIG_UAC_FREQ_NUM_MAX=10`, hub-capable via `CONFIG_USB_HOST_HUBS_SUPPORTED=y`), selecting `48,000 Hz` Type-I PCM ranked `24-bit` (`3 B` packed or `4 B` MSB-aligned) -> `32-bit` (`4 B`) -> `16-bit` (`2 B`). `audio_task` feeds decoded `float32[64]` directly into `nam_amp_process_mono_f32`, preserving full `24/32-bit` ADC dynamic range ahead of high-gain amp models.
-- **Clock Pacing & PI Drift Resampler**: When `I2S` (`ES8388`) is online and active on `IN` or `OUT`, `I2S_NUM_0` DMA paces `audio_task` (writing `0` to `ES8388` DAC when `OUT = USB`). When `I2S` is absent or both routes are `USB`, an `ESP_TIMER_ISR` pacer (`1333 + 1333 + 1334 = 4000 us` per `192` frames = exact `48,000.000 Hz`) drives `audio_task`. `1,024`-frame (`4 KiB`) `L2MEM` lock-free SPSC `float32` RX/TX rings absorb `1 ms` (`48f`) USB vs `1.333 ms` (`64f`) DSP framing with a PI fractional linear interpolator (`256`-frame = `5.33 ms` target fill, `+/- 2500 ppm` lock range) and `TX_DONE` `1`-URB staging.
+- **Dedicated `OTG_HS` PHY & Custom `DFIFO`**: Uses ESP32-P4's High-Speed UTMI controller (`pin49/50`, `1,024`-line = `4 KiB` hardware FIFO) with custom FIFO allocation (`rx = 384`, `nptx = 128`, `ptx = 384` lines -> `1,536 B` RX + `1,536 B` Periodic TX MPS capacity, exceeding both the `1,023 B` Full-Speed and `1,024 B` single-transaction High-Speed isochronous maximums in both directions simultaneously) while `USB Serial/JTAG` (`GPIO24/25`) and `EK79007` LCD (`GPIO26/27`) operate without conflict.
+- **Dual-Standard Enumeration (`UAC 1.0` & `UAC 2.0`, `FS` & `HS`)**: Pre-filters `bInterfaceProtocol` (`0x00` vs `0x20`), dispatching `UAC 1.0` interfaces to `espressif/usb_host_uac` and `UAC 2.0` interfaces (`IAD` + `bcdADC == 0x0200`) to the taskless `uac2_host` client across both Full-Speed (`1 ms` frames) and High-Speed (`125 us` microframes, `16 / interval` packets per `2.0 ms` URB within HCD's `61`-QTD limit). For `UAC 2.0`, `uac2_host` walks `Terminal -> Clock Multiplier / Clock Selector -> Clock Source` (`0x0A`), verifies `SAM_FREQ` `RANGE`, configures `48,000 Hz` (`SET_CUR`) + `CLK_VALID` before `SET_INTERFACE`, and negotiates `32-bit` Feature Unit `VOLUME`/`MUTE` `RANGE`/`CUR`.
+- **Format Negotiation & Full `float32` Precision**: Walks all alternate settings (hub-capable via `CONFIG_USB_HOST_HUBS_SUPPORTED=y`, up to `8ch` on FS and `16ch` on HS), selecting `48,000 Hz` Type-I PCM ranked `24-bit` (`3 B` packed or `4 B` MSB-aligned) -> `32-bit` (`4 B`) -> `16-bit` (`2 B`). `audio_task` feeds decoded `float32[64]` directly into `nam_amp_process_mono_f32`, preserving full `24/32-bit` ADC dynamic range ahead of high-gain amp models.
+- **Async Feedback & PI Drift Resampler**: Decodes `UAC 2.0` explicit feedback IN endpoints (`4 B` `Q16.16` on HS, `3 B` `Q10.14` or `4 B` `Q16.16` on FS, clamping `bInterval <= 6`) and companion RX implicit feedback to pace variable TX packet sizes. When `I2S` (`ES8388`) is online and active on `IN` or `OUT`, `I2S_NUM_0` DMA paces `audio_task` (writing `0` to `ES8388` DAC when `OUT = USB`). When `I2S` is absent or both routes are `USB`, an `ESP_TIMER_ISR` pacer (`1333 + 1333 + 1334 = 4000 us` per `192` frames = exact `48,000.000 Hz`) drives `audio_task`. `1,024`-frame (`4 KiB`) `L2MEM` lock-free SPSC `float32` RX/TX rings absorb USB vs `1.333 ms` (`64f`) DSP framing with a PI fractional linear interpolator (`256`-frame = `5.33 ms` target fill, `+/- 2500 ppm` lock range).
 
 ---
 
@@ -271,7 +272,7 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
 | `CONFIG_ESP_NAM_CONSOLE` | `y` | — | Omits `main/console.cpp` and the `8 KiB` internal SRAM `console_repl` task |
 | `CONFIG_ESP_NAM_CODEC` | `y` | `IDF_TARGET_ESP32P4` | Omits `es8388_audio` / `I2S0` transport and `hw_bypass`; locks routing to `USB` (or `48 kHz` `esp_timer` pacer) |
 | `CONFIG_ESP_NAM_M144_CTRL` | `y` | `ESP_NAM_CODEC` | Omits `audio_module` (`STM32G030` `0x33` electret bias & jack controller) for standalone `ES8388` boards |
-| `CONFIG_ESP_NAM_USB_AUDIO` | `y` | `SOC_USB_OTG_SUPPORTED` | Omits `uac_audio` & `main/usb_audio.c`, freeing 5 USB tasks, `26 KiB` stacks, and `8 KiB` `L2MEM` SPSC rings |
+| `CONFIG_ESP_NAM_USB_AUDIO` | `y` | `SOC_USB_OTG_SUPPORTED` | Omits `uac_audio` & `main/usb_audio.c`, freeing 6 USB tasks (`30 KiB` PSRAM stacks) and `8 KiB` `L2MEM` SPSC rings |
 | `CONFIG_ESP_NAM_SDCARD` | `y` | `IDF_TARGET_ESP32P4` | Omits `main/sdcard.c` (`sd_worker` and `SDMMC` Slot 0 mount) |
 | `CONFIG_ESP_NAM_NOISE_GATE` | `y` | — | Bypasses Core 0 input envelope noise gate; disables `Threshold` / `Noise Gate` controls |
 | `CONFIG_ESP_NAM_CAB_IR` | `y` | — | Omits `cab_ir` & `main/ir_store.cpp`, freeing `~8.5 KiB` `L2MEM` FIR buffers and the `16 KiB` `ir_worker` task |
@@ -299,9 +300,9 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
 | `tone_eq` | library | `components/tone_eq` | 3-band `100 / 800 / 3200 Hz` biquad equalizer wrapping `esp_ae_eq` (`Q27` `int32`) |
 | `es8388_audio` | library | `components/es8388_audio` | `ES8388` probe + full-duplex `I2S` setup, `5 mA` pad damping, `180°` sleeve cancellation, `hw_bypass` |
 | `audio_module` | library | `components/audio_module` | `M144` `STM32G030` (`0x33`) mic pull-up control and headphone jack detection |
-| `uac_audio` | library | `components/uac_audio` | Taskless `OTG_HS` + UAC 1.0 (`48 kHz`, `16/24/32-bit`) engine, `L2MEM` SPSC rings, PI drift resampler |
+| `uac_audio` | library | `components/uac_audio` | Taskless `OTG_HS` + UAC 1.0 / 2.0 (`FS`/`HS`, `48 kHz`, `16/24/32-bit`) engine, `L2MEM` SPSC rings, PI drift resampler |
 | `main` / `board_audio` | app | `main/main.cpp`, `main/board_audio.c` | Codec-optional boot, `J1` pin map, `I2C1` pull-ups + `175 ns` HW glitch filter |
-| `usb_audio` | app | `main/usb_audio.{h,c}` | Owns `usb_lib`, `uac_cls`, `uac_rx`, `uac_tx`, and `uac_mgr` FreeRTOS tasks on Core 0 (PSRAM stacks) |
+| `usb_audio` | app | `main/usb_audio.{h,c}` | Owns `usb_lib`, `uac_cls`, `uac2_cls`, `uac_rx`, `uac_tx`, and `uac_mgr` FreeRTOS tasks on Core 0 (PSRAM stacks) |
 | `audio_task` | app | `main/audio_task.cpp` | Dual-core real-time pipeline, `I2S`/`USB` I/O router, `esp_timer` fallback pacer, Gate, EQ, Trim |
 | `model_store` / `ir_store` | app | `main/model_store.cpp`, `main/ir_store.cpp` | Async `/sdcard` scanners/loaders, `.p4cache` & `.lite.p4cache` persistence, NVS `nam/model` & `nam/ir` |
 | `dsp_settings` / `sdcard` | app | `main/dsp_settings.c`, `main/sdcard.c` | `400 ms` debounced NVS settings writer; mutex-guarded SDMMC Slot 0 manager |

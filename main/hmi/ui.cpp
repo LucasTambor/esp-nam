@@ -1496,33 +1496,38 @@ static void update_settings_modal_text(const audio_task_stats &stats)
         (stats.ir_cycles == 0 || cpu_hz == 0) ? 0.0 : (static_cast<double>(stats.ir_cycles) * 1000.0) / cpu_hz;
     const double total_lat_ms = compute_active_latency_ms(stats, uac);
 
-    char usb_rx_line[160];
-    char usb_tx_line[160];
+    char usb_rx_line[176];
+    char usb_tx_line[176];
 #ifdef CONFIG_ESP_NAM_USB_AUDIO
     if (uac.rx.connected && uac.rx.format_supported) {
         snprintf(usb_rx_line, sizeof(usb_rx_line),
-                 "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Ch%d]  Fill %" PRIu32 "f  U/O %" PRIu32 "/%" PRIu32,
+                 "UAC%u %s \"%.20s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Ch%d]  Fill %" PRIu32 "f  U/O %" PRIu32
+                 "/%" PRIu32,
+                 uac.rx.uac_version ? uac.rx.uac_version : 1U, uac.rx.high_speed ? "HS" : "FS",
                  uac.rx.product, uac.rx.vid, uac.rx.pid, uac.rx.bit_resolution, uac.rx.subframe_size, uac.rx.channels,
                  stats.usb_in_ch, uac.rx.ring_fill_frames, uac.rx.underruns, uac.rx.overruns);
     } else if (uac.rx.connected) {
-        snprintf(usb_rx_line, sizeof(usb_rx_line), "\"%.28s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+        snprintf(usb_rx_line, sizeof(usb_rx_line), "UAC%u %s \"%.24s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+                 uac.rx.uac_version ? uac.rx.uac_version : 1U, uac.rx.high_speed ? "HS" : "FS",
                  uac.rx.product, uac.rx.vid, uac.rx.pid);
     } else {
-        snprintf(usb_rx_line, sizeof(usb_rx_line), "Disconnected (OTG_HS Type-A)   |   Selected Input: Ch %d",
+        snprintf(usb_rx_line, sizeof(usb_rx_line), "Disconnected (OTG_HS Type-C/A)   |   Selected Input: Ch %d",
                  stats.usb_in_ch);
     }
 
     if (uac.tx.connected && uac.tx.format_supported) {
         snprintf(usb_tx_line, sizeof(usb_tx_line),
-                 "\"%.24s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Vol %d%%]  Fill %" PRIu32 "f  U/O %" PRIu32
+                 "UAC%u %s \"%.20s\" (%04x:%04x)  48k / %ub (%uB) / %uch [Vol %d%%]  Fill %" PRIu32 "f  U/O %" PRIu32
                  "/%" PRIu32,
+                 uac.tx.uac_version ? uac.tx.uac_version : 1U, uac.tx.high_speed ? "HS" : "FS",
                  uac.tx.product, uac.tx.vid, uac.tx.pid, uac.tx.bit_resolution, uac.tx.subframe_size, uac.tx.channels,
                  stats.usb_out_vol, uac.tx.ring_fill_frames, uac.tx.underruns, uac.tx.overruns);
     } else if (uac.tx.connected) {
-        snprintf(usb_tx_line, sizeof(usb_tx_line), "\"%.28s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+        snprintf(usb_tx_line, sizeof(usb_tx_line), "UAC%u %s \"%.24s\" (%04x:%04x)  Unsupported (no 48 kHz PCM)",
+                 uac.tx.uac_version ? uac.tx.uac_version : 1U, uac.tx.high_speed ? "HS" : "FS",
                  uac.tx.product, uac.tx.vid, uac.tx.pid);
     } else {
-        snprintf(usb_tx_line, sizeof(usb_tx_line), "Disconnected (OTG_HS Type-A)   |   Output Volume: %d%%",
+        snprintf(usb_tx_line, sizeof(usb_tx_line), "Disconnected (OTG_HS Type-C/A)   |   Output Volume: %d%%",
                  stats.usb_out_vol);
     }
 #else
@@ -1579,8 +1584,30 @@ static void update_settings_modal_text(const audio_task_stats &stats)
     snprintf(pie_line, sizeof(pie_line), "PIE 3ch/8ch Self-Test: %s (max diff %d LSB)",
              info.pie_self_test_ok ? "PASS" : "FAIL", info.pie_self_test_diff);
 
-    const char *in_act_s = stats.in_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
-    const char *out_act_s = stats.out_route_active == AUDIO_ROUTE_USB ? "USB UAC 1.0" : "M144 I2S";
+    char in_act_buf[24];
+    char out_act_buf[24];
+    if (stats.in_route_active == AUDIO_ROUTE_USB) {
+        if (uac.rx.connected && uac.rx.uac_version >= 1U) {
+            snprintf(in_act_buf, sizeof(in_act_buf), "USB UAC %u.0 (%s)",
+                     uac.rx.uac_version, uac.rx.high_speed ? "HS" : "FS");
+        } else {
+            snprintf(in_act_buf, sizeof(in_act_buf), "USB UAC");
+        }
+    } else {
+        snprintf(in_act_buf, sizeof(in_act_buf), "M144 I2S");
+    }
+    if (stats.out_route_active == AUDIO_ROUTE_USB) {
+        if (uac.tx.connected && uac.tx.uac_version >= 1U) {
+            snprintf(out_act_buf, sizeof(out_act_buf), "USB UAC %u.0 (%s)",
+                     uac.tx.uac_version, uac.tx.high_speed ? "HS" : "FS");
+        } else {
+            snprintf(out_act_buf, sizeof(out_act_buf), "USB UAC");
+        }
+    } else {
+        snprintf(out_act_buf, sizeof(out_act_buf), "M144 I2S");
+    }
+    const char *in_act_s = in_act_buf;
+    const char *out_act_s = out_act_buf;
 #ifdef CONFIG_ESP_NAM_CODEC
     const char *codec_s = stats.i2s_available ? "Online (ES8388 @ 0x10)" : "Offline";
 #else
