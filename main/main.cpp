@@ -19,7 +19,6 @@
 #endif
 
 #ifdef CONFIG_ESP_NAM_UI
-#include "hmi/display_init.h"
 #include "hmi/ui.h"
 #endif
 
@@ -109,9 +108,9 @@ extern "C" void app_main(void)
     audio_task_set_bypass(1);
 
 #ifdef CONFIG_ESP_NAM_UI
-    lv_display_t *disp = display_init();
-    if (disp != nullptr) {
-        ui_init(disp);
+    const esp_err_t ui_err = ui_start();
+    if (ui_err != ESP_OK) {
+        ESP_LOGW(TAG, "ESP-GSP HMI startup failed: %s", esp_err_to_name(ui_err));
     }
 #endif
 

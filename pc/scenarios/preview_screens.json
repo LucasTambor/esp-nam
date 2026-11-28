@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "timeout_seconds": 30,
+  "checks": [
+    "nam browser opens and closes",
+    "ir browser opens and closes",
+    "settings modal opens and closes"
+  ],
+  "steps": [
+    { "action": "wait_visible", "name": "rack", "visible": true, "max_frames": 60 },
+    { "action": "screenshot", "file": "01_main_rack.png" },
+
+    { "action": "tap", "name": "nam_field_btn", "callbacks": ["nam_browse_click"] },
+    { "action": "wait_visible", "name": "browser_modal", "visible": true, "max_frames": 120, "check": "nam browser opens and closes" },
+    { "action": "wait_visible", "name": "modal_list", "visible": true, "max_frames": 60 },
+    { "action": "screenshot", "file": "02_nam_browser.png" },
+    { "action": "tap", "name": "modal_close_btn", "callbacks": ["browser_closed"] },
+    { "action": "wait_visible", "name": "browser_modal", "visible": false, "max_frames": 60, "check": "nam browser opens and closes" },
+
+    { "action": "tap", "name": "ir_field_btn", "callbacks": ["ir_browse_click"] },
+    { "action": "wait_visible", "name": "browser_modal", "visible": true, "max_frames": 120, "check": "ir browser opens and closes" },
+    { "action": "screenshot", "file": "03_ir_browser.png" },
+    { "action": "tap", "name": "modal_close_btn", "callbacks": ["browser_closed"] },
+    { "action": "wait_visible", "name": "browser_modal", "visible": false, "max_frames": 60, "check": "ir browser opens and closes" },
+
+    { "action": "tap", "name": "gear_btn", "callbacks": ["settings_open"] },
+    { "action": "wait_visible", "name": "settings_modal", "visible": true, "max_frames": 120, "check": "settings modal opens and closes" },
+    { "action": "screenshot", "file": "04_settings_telemetry.png" },
+    { "action": "tap", "name": "settings_close_btn", "callbacks": ["settings_closed"] },
+    { "action": "wait_visible", "name": "settings_modal", "visible": false, "max_frames": 60, "check": "settings modal opens and closes" }
+  ]
+}

@@ -1,4 +1,5 @@
 build/
+.sim_build/
 managed_components/
 sdkconfig
 sdkconfig.old

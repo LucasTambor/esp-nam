@@ -1,0 +1,129 @@
+{
+  "params": [
+    "arc_name",
+    "arc_bind",
+    "arc_cb",
+    "dot_name",
+    "cap_name",
+    "cap_press_cb",
+    "cap_rel_cb",
+    "hit_name",
+    "tap_cb",
+    "val_name",
+    "val_bind",
+    "title",
+    "init_text",
+    "min_val",
+    "max_val",
+    "init_val",
+    "dot_x",
+    "dot_y"
+  ],
+  "objects": [
+    {
+      "type": "container",
+      "x": 0,
+      "y": 0,
+      "w": 128,
+      "h": 162,
+      "enabled": true
+    },
+    {
+      "type": "arc",
+      "parent": 0,
+      "name": "$arc_name",
+      "bind": "$arc_bind",
+      "x": 15,
+      "y": 2,
+      "w": 98,
+      "h": 98,
+      "min": "$min_val",
+      "max": "$max_val",
+      "value": "$init_val",
+      "start_angle": 225,
+      "sweep": 270,
+      "thickness": 7,
+      "bg_color": "#1E2533",
+      "fg_color": "#2EA8FF",
+      "interactive": true,
+      "enabled": true,
+      "events": [
+        { "event": "value", "action": "call", "callback": "$arc_cb" },
+        { "event": "click", "action": "call", "callback": "$tap_cb" }
+      ]
+    },
+    {
+      "type": "rect",
+      "parent": 0,
+      "name": "$dot_name",
+      "x": { "default": "$dot_x", "min": 0, "max": 120 },
+      "y": { "default": "$dot_y", "min": 0, "max": 110 },
+      "w": 11,
+      "h": 11,
+      "radius": 6,
+      "bg_color": "#74D2FF"
+    },
+    {
+      "type": "button",
+      "parent": 0,
+      "name": "$cap_name",
+      "x": 30,
+      "y": 17,
+      "w": 68,
+      "h": 68,
+      "radius": 34,
+      "bg_color": "#181C24",
+      "pressed_color": "#222936",
+      "border_color": "#2D3646",
+      "border_width": 2,
+      "enabled": true,
+      "events": [
+        { "event": "press", "action": "call", "callback": "$cap_press_cb" },
+        { "event": "release", "action": "call", "callback": "$cap_rel_cb" },
+        { "event": "cancel", "action": "call", "callback": "$cap_rel_cb" },
+        { "event": "click", "action": "call", "callback": "$tap_cb" }
+      ]
+    },
+    {
+      "type": "button",
+      "parent": 0,
+      "name": "$hit_name",
+      "x": 2,
+      "y": 106,
+      "w": 124,
+      "h": 52,
+      "bg_color": "#11141A",
+      "bg_opacity": 0,
+      "press_feedback": false,
+      "enabled": true,
+      "callback": "$tap_cb"
+    },
+    {
+      "type": "label",
+      "parent": 0,
+      "x": 2,
+      "y": 108,
+      "w": 124,
+      "h": 22,
+      "text": "$title",
+      "font_size": 16,
+      "fg_color": "#D8E2F0",
+      "text_align": "center"
+    },
+    {
+      "type": "label",
+      "parent": 0,
+      "name": "$val_name",
+      "bind": "$val_bind",
+      "x": 2,
+      "y": 132,
+      "w": 124,
+      "h": 20,
+      "text": "$init_text",
+      "font_size": 14,
+      "fg_color": "#5CC8FF",
+      "text_align": "center",
+      "font_charset": " +-0123456789.dBNA/"
+    }
+  ]
+}

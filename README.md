@@ -6,6 +6,8 @@ ESP-NAM provides a modular, digital audio platform designed for custom guitar pe
 
 Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) at **`3.27 ms` end-to-end hardware latency** on `I2S -> I2S`, with dynamic runtime **`I2S` / `USB`** selection and automatic fallback to `USB` when no analog codec is present. Reference hardware validation is performed on the **ESP32-P4X-Function-EV-Board** (`ESP32-P4` rev `v3.2`, `32 MB` Hex PSRAM) paired with the **M5Stack Module Audio** (`ES8388`) and an optional **7-inch `1024x600` MIPI-DSI Touchscreen** (`EK79007` + `GT911`).
 
+![ESP-NAM 1024x600 Touchscreen HMI](docs/images/01_main_rack.png)
+
 - **Zero-dependency RISC-V PIE (`Xesppie`) NAM engine (`components/nam_riscv`).** Both 8-channel `A2-Full` (`12,146` weights, `1.01 ms` / `402k` cycles) and 3-channel `A2-Lite` (`1,871` weights, `0.37 ms` / `149k` cycles, `57 KiB` `L2MEM`) WaveNet models execute via 128-bit RISC-V PIE (`Xesppie`) SIMD assembly in internal `L2MEM` SRAM + `IRAM` across all `SOC_CPU_HAS_PIE` SoCs, with `< 2e-4` (`8ch`) and `6.7e-5` (`3ch`) RMS error vs IEEE `float32` and **zero** external git submodules (`-865.6 KiB` smaller flash image).
 - **Dual primary audio interfaces with live dynamic routing.** Equal first-class support for low-latency analog I2S audio (`ES8388` codec) and class-compliant digital USB Host audio (`UAC 1.0` and `UAC 2.0`). Route Input and Output independently (`I2S->I2S`, `USB->USB`, `USB->I2S`, `I2S->USB`) from the touchscreen or serial console, with automatic fallback to USB when the analog codec is absent.
 - **Direct `.nam` and `.namb` loading from microSD.** Copy standard WaveNet A2 `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. Built-in zero-AST streaming JSON and binary loaders calibrate per-layer scales on device and persist `608`-byte `.p4cache` (`8ch`) and `.lite.p4cache` (`3ch`) files so cached loads complete in `~0.30–0.43 s`.
@@ -29,7 +31,7 @@ The primary target platform is the **ESP32-P4** (chip revision `v3.1+`, `v3.2` o
 | **CPU Architecture** | Dual-core 32-bit RISC-V HP cores @ `400 MHz` | Core 0 executes I/O routing, Noise Gate, Tone EQ, USB host, and UI; Core 1 executes Stage B DSP (NAM forward pass + Cab IR) |
 | **Vector Extension** | Espressif Processor Instruction Extensions (`Xesppie`) | 128-bit SIMD vector execution for `nam_riscv` WaveNet A2 kernels (`CONFIG_SOC_CPU_HAS_PIE=y`) |
 | **Internal SRAM** | `768 KB` High-Performance `L2MEM` SRAM | Low-latency DMA-capable memory (`MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA`) for NAM history rings, weights, IR FIR buffers, and SPSC rings |
-| **External Memory** | `32 MB` Hex PSRAM @ `250 MHz` (X16 mode, 128 B cache line) | Stores UI framebuffers (`3 x 1.2 MB`), LVGL heaps, file catalogs, JSON parsers, and FreeRTOS task stacks |
+| **External Memory** | `32 MB` Hex PSRAM @ `250 MHz` (X16 mode, 128 B cache line) | Stores UI framebuffers (`3 x 1.2 MB`), `ESP-GSP` scene/glyph pools, file catalogs, JSON buffers, and FreeRTOS task stacks |
 | **USB Host Controller** | On-chip `OTG_HS` controller with UTMI High-Speed PHY | Full-duplex `UAC 1.0` and `UAC 2.0` host streaming across Full-Speed (`12 Mbps`) and High-Speed (`480 Mbps`) |
 | **Display Controller** | 2-lane MIPI-DSI Host Controller + `DMA2D` accelerator | Drives `1024x600` RGB565 panel at `60 Hz` using triple partial buffers with zero CPU blit overhead |
 | **Storage Controller** | 4-bit `SDMMC` Slot 0 Host Controller | High-speed FAT32 access for `.nam`, `.namb`, `.wav`, and `.p4cache` storage |
@@ -81,7 +83,7 @@ flowchart TD
 
 ### 2. Headless Guitar Pedal / Stompbox
 - **Configuration**: `CONFIG_ESP_NAM_UI=n`, `CONFIG_ESP_NAM_CODEC=y`, `CONFIG_ESP_NAM_USB_AUDIO=y` (or `n`), `CONFIG_ESP_NAM_SDCARD=y`.
-- **Resource Savings**: Omits the MIPI-DSI display subsystem and LVGL task loop. Frees `~3.6 MB` of PSRAM framebuffers, `28 KiB` of internal `L2MEM` draw buffers, and eliminates the `esp_lv_adapter` and `gt911_poll` tasks.
+- **Resource Savings**: Omits the MIPI-DSI display subsystem and `ESP-GSP` bundle/tasks. Frees `~3.6 MB` of PSRAM framebuffers, `28 KiB` of internal `L2MEM` draw buffers, and eliminates the `esp_gsp`, `hmi_worker`, and `gt911_poll` tasks.
 - **Use Case**: Compact guitar pedal enclosure with physical hardware potentiometers, footswitches, or direct boot into saved NVS captures.
 
 ### 3. USB-Only Audio Rig (Zero Analog Wiring)
@@ -294,23 +296,15 @@ Connect a USB Type-C cable from the development PC to the onboard **USB Serial/J
 
 ### Touchscreen Interface (`1024x600`)
 
-```
-+---------------------------------------------------------------------------------------------------------+
-| [IN: I2S/USB]  [59 fps | 14% | 72%]            ESP-NAM             [48k | 3.3 ms]  [OUT: I2S/USB]  [*]  |
-+---------------------------------------------------------------------------------------------------------+
-| [IN ]  ( ) Input      ( ) Gate       ( ) Bass       ( ) Mid        ( ) Treble     ( ) Output   [OUT] |
-| [MTR]   0.0 dB         -60.0 dB        5.0 (0dB)      5.0 (0dB)      5.0 (0dB)      0.0 dB      [MTR] |
-|       [Gate: ON ]                 [EQ: ON ]                       [ACTIVE CHAIN]                        |
-| ------------------------------------------------------------------------------------------------------- |
-| [DIR]  NAM: Deluxe Reverb 1965.nam                    [ < ] [ > ] [ X ]           [PIE 8ch FULL]        |
-| ------------------------------------------------------------------------------------------------------- |
-| [DIR]  CAB: 4x12 Vintage 30 Studio.wav (1024 taps)    [ < ] [ > ] [ X ]           [IR ON]               |
-+---------------------------------------------------------------------------------------------------------+
-```
+| Main Rack & Live Peak Meters | Engine & Telemetry Modal |
+| :---: | :---: |
+| ![Main Rack](docs/images/01_main_rack.png) | ![Engine & Telemetry Modal](docs/images/04_settings_telemetry.png) |
+| **NAM Model Browser (`/sdcard`)** | **Cabinet IR Browser (`/sdcard/*.wav`)** |
+| ![NAM Model Browser](docs/images/02_nam_browser.png) | ![Cabinet IR Browser](docs/images/03_ir_browser.png) |
 
 - **Header Bar**:
   - **Outer `IN: I2S / USB` & `OUT: I2S / USB` Route Pills**: Tap to toggle input and output routes live (saved to NVS). Color-coded blue for `I2S`, green for streaming `USB` (with `C1`/`C2` channel badge), and amber (`USB --`) when awaiting device enumeration.
-  - **Telemetry Pills**: Left pill shows LVGL rendered frame rate and dual-core CPU load (`xx fps | CPU0% | CPU1%`). Right pill shows active round-trip latency (`48k | 3.3 ms`).
+  - **Telemetry Pills**: Left pill shows `ESP-GSP` rendered frame rate and dual-core CPU load (`xx fps | CPU0% | CPU1%`). Right pill shows active round-trip latency (`48k | 3.3 ms`).
   - **Settings Gear (`*`)**: Opens the **Engine & Telemetry Modal** displaying enumerated USB device descriptors (`VID:PID`, UAC version, speed, bit resolution, channels), USB Input Channel selector (`Ch 1` / `Ch 2`), buffer underruns/overruns, free `L2MEM` DMA, and a `Reset Stats` button.
 - **Peak Meters**: 24-segment LED bar meters (`-60.0` to `0.0 dBFS`) with numeric dBFS readouts updated at `30 Hz`.
 - **Rotary Halo Knobs**: Drag vertically on the center cap or circularly around the halo. **Double-tap** any knob to reset to default. Auto-persisted to NVS after `400 ms` idle:
@@ -367,21 +361,31 @@ Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyA
 
 ---
 
-## Building and Flashing
+## Building, Previewing, and Flashing
 
 ### Requirements
-- **ESP-IDF** `>= 5.5.3` (`v6.2-dev` tested) with the `riscv32-esp-elf` toolchain installed.
+- **ESP-IDF** `>= 6.0` (`v6.2-dev` tested) with the `riscv32-esp-elf` toolchain installed.
+- **`esp-gsp-tools`** installed in the active ESP-IDF Python environment (`python -m pip install -U esp-gsp-tools`).
 - Target SoC must support `CONFIG_SOC_CPU_HAS_PIE` (e.g. `esp32p4`). Zero external git submodules are required.
 
 ### Build, Flash, and Monitor
 ```bash
 cd /home/tambor/projects/esp-nam
+python -m pip install -U esp-gsp-tools
 idf.py set-target esp32p4
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
 If `sdkconfig.defaults` is modified, run `idf.py fullclean` before building so Kconfig symbols regenerate cleanly. Exit monitor with `Ctrl+]`.
+
+### ESP-GSP PC Simulator Preview (`pc/`)
+Preview the `1024x600` UI and portable C11 HMI logic (`main/hmi/ui_core.c`) on the host without hardware attached:
+```bash
+./scripts/preview_ui.sh --browser          # Interactive browser preview at http://127.0.0.1:3222/
+./scripts/preview_ui.sh --screenshots      # Headless 4-screen PNG capture into .sim_build/preview/latest/
+./scripts/preview_ui.sh --firmware-bundle  # Smoke-test the ESP-IDF compiled bundle.gspb directly
+```
 
 ---
 
@@ -391,7 +395,7 @@ Under **`ESP-NAM Configuration`** (`main/Kconfig.projbuild`), features can be to
 
 | Kconfig Symbol | Default | Scope | Description & Resource Impact When Disabled |
 | --- | --- | --- | --- |
-| `CONFIG_ESP_NAM_UI` | `y` | `esp32p4` | `1024x600` MIPI-DSI LVGL v9 HMI and `GT911` touch poller. Disable for headless pedals to save `~3.6 MB` PSRAM, `28 KiB` `L2MEM`, and 2 tasks. |
+| `CONFIG_ESP_NAM_UI` | `y` | `esp32p4` | `1024x600` MIPI-DSI `ESP-GSP` RGB565 HMI and `GT911` touch poller. Disable for headless pedals to save `~3.6 MB` PSRAM, `28 KiB` `L2MEM`, and 3 UI tasks. |
 | `CONFIG_ESP_NAM_CONSOLE` | `y` | Any | Interactive `nam>` serial REPL. Disable in sealed builds to save an `8 KiB` internal SRAM task stack. |
 | `CONFIG_ESP_NAM_CODEC` | `y` | `esp32p4` | `ES8388` full-duplex `I2S0` driver and `hw_bypass`. Disable for USB-only rigs or timer-paced builds. |
 | `CONFIG_ESP_NAM_M144_CTRL` | `y` | `ESP_NAM_CODEC` | `M144` `STM32G030` (`0x33`) jack controller. Disable when using standalone `ES8388` boards without the M144 MCU. |
@@ -419,8 +423,20 @@ main/
   usb_audio.{h,c}       USB Host OTG_HS + UAC 1.0 / UAC 2.0 FreeRTOS worker tasks (Core 0, PSRAM stacks)
   console.{h,cpp}       USB Serial/JTAG REPL commands and telemetry formatting
   hmi/
-    display_init.{h,c}  EK79007 1024x600 MIPI-DSI TRIPLE_PARTIAL + 100 Hz async GT911 touch poller
-    ui.{h,cpp}          ESP-NAM LVGL v9 interface, I/O route pills, /sdcard modals, Telemetry modal
+    display_init.{h,c}  EK79007 1024x600 MIPI-DSI esp_display_present + 100 Hz async GT911 logical mapper
+    ui_backend.h        Platform-agnostic C11 backend contract shared by ESP32-P4 and PC simulator
+    ui_core.{h,c}       Portable C11 ESP-GSP HMI controller, RGB565 Canvas meters, marquee, list binder
+    ui.{h,cpp}          ESP32-P4 hmi_worker task, audio/store bindings, and orderly ui_stop() teardown
+scenes/
+  main.json             Declarative 1024x600 RGB565 ESP-GSP scene, dynamic themes, and modal layers
+  components/           Parameterized Knob, SelectorBar, and IconButton JSON components
+  assets/               Montserrat-Medium TTF, lossless meter Canvas placeholders, compiled vector SVGs
+pc/
+  CMakeLists.txt        Native CMake sim_bridge target compiling scenes/main.json + main/hmi/ui_core.c
+  platform_pc.c         Host mock DSP/meter/UAC/SD backend for interactive and headless simulation
+  scenarios/            Repeatable headless verification and screenshot capture scenarios
+docs/
+  images/               1024x600 ESP-GSP UI screenshots (rack, NAM browser, IR browser, telemetry)
 components/
   nam_riscv/            Standalone RISC-V PIE (Xesppie, SOC_CPU_HAS_PIE) 8ch & 3ch WaveNet A2 engine
   nam_amp/              Sole caller of nam_riscv_process, reset, and -18 dBFS loudness normalization
@@ -448,4 +464,4 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for complete mathematical derivations, du
 
 ## License and Third-Party Notices
 
-- Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp_lvgl_adapter`, `usb`, `usb_host_uac`, `lvgl`) retain their respective Apache-2.0 / MIT licenses.
+- Managed ESP-IDF / Espressif components (`esp32_p4_function_ev_board_noglib`, `esp_codec_dev`, `esp-dsp`, `esp_audio_effects`, `esp-gsp`, `esp_display_present`, `usb`, `usb_host_uac`) retain their respective Apache-2.0 / Modified-MIT licenses.
