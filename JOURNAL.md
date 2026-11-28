@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-11-28 — `NAM` and `CAB` selector names and browser header top-aligned in `ESP-GSP`
+
+- Symptom: On the `1024x600` `ESP-GSP` main rack and `/sdcard` browser modals, the `NAM` model name (`nam_lbl_*`), `CAB` IR name (`ir_lbl_*`), and browser modal header (`modal_hdr_lbl`) rendered pushed against the top edge of their boxes (`top = 4 px`, `bottom = 30 px` inside `46 px` selector fields; `top = 2 px`, `bottom = 26 px` in the `48 px` modal header).
+- Root cause: `gspc` (`0.11.3`) classifies any runtime-bound `label` with `text_align: "left"`, `overflow: "clip"`, and `h >= 2 * line_height` as dynamic multiline text and anchors line 1 at the top of `h` instead of centering a single line vertically. `selector_bar.json` declared `h: 46` (`font_size: 16`, `overflow: "clip"`) on `$lbl_idle/load/live/mute/err_name`, and `scenes/main.json` declared `h: 48` (`font_size: 18`, default `overflow: "clip"`) on `modal_hdr_lbl` and `h: 32` (`font_size: 16`) on `modal_empty_*`.
+- Fix: Size the five selector-bar marquee labels in `scenes/components/selector_bar.json` to single-line `y: 11, h: 26` inside the `46 px` clip viewport (removing the unused dynamic `y` range), add `overflow: "ellipsis"` to `modal_hdr_lbl` and `modal_empty_*` in `scenes/main.json`, align `browser_row` `row_lbl` to `y: 16, h: 26`, and regenerate `docs/images/01_main_rack.png`, `02_nam_browser.png`, and `03_ir_browser.png`.
+- Files: `scenes/components/selector_bar.json`, `scenes/main.json`, `docs/images/01_main_rack.png`, `docs/images/02_nam_browser.png`, `docs/images/03_ir_browser.png`
+- Validation: `idf.py build` (`esp32p4`) and `./scripts/preview_ui.sh --screenshots` pass (`bundle.gspb` `-832 B`). Pixel inspection confirms `17 px` top / `17 px` bottom cap-height margin (`center = 22.5 / 22.5`) inside `NAM` and `CAB` selector fields and browser rows, and `14 px` top / `14 px` bottom (`center = 23.5 / 23.5`) on `modal_hdr_lbl`.
+
 ### 2026-11-28 — `nam_riscv` PSRAM struct misalignment, `143..193`-block TLSF fragmentation, frame-`32` L1 false sharing, and PSRAM XIP hot-path leaks
 
 - Symptom: Inspecting `build/esp-nam.elf` and runtime `nam_riscv` allocations revealed that `nam_riscv_model` (`3,808` B, holding `alignas(16) head_w_packed`, `rechannel_scaled`, and `23` `QuantLayer` descriptors) landed in external `250 MHz` PSRAM at `4`-byte TLSF alignment, layer weights/histories fragmented `L2MEM` into `142` (`8ch`) / `192` (`3ch`) `16`-byte-aligned blocks with `32`-byte TLSF stride gaps, dual-core `[0..32)` vs `[32..64)` slices shared `64`-byte L1 D-Cache lines at frame `32`, and `IRAM_ATTR` DSP routines still fetched `.rodata.cst4` float literals (`0x4815b5b4`), `dsps_dotprod_f32_arp4` (`0x48041a40`, using `esp.lp.setup`), and `dsps_mulc_f32_ansi` (`0x48041a92`) from PSRAM XIP.

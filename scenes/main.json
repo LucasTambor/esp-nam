@@ -964,7 +964,7 @@
       "parent_name": "browser_row_root",
       "name": "row_lbl",
       "x": 18,
-      "y": 15,
+      "y": 16,
       "w": 636,
       "h": 26,
       "text": "Model.nam",
@@ -1053,7 +1053,8 @@
       "text": "Select NAM Model (/sdcard)",
       "font_size": 18,
       "fg_color": "#F2F6FA",
-      "text_align": "left"
+      "text_align": "left",
+      "overflow": "ellipsis"
     },
     {
       "type": "label",
@@ -1194,7 +1195,8 @@
       "text": "Scanning /sdcard directory...",
       "font_size": 16,
       "fg_color": "#8CCBFF",
-      "text_align": "left"
+      "text_align": "left",
+      "overflow": "ellipsis"
     },
     {
       "type": "label",
@@ -1209,7 +1211,8 @@
       "text": "MicroSD card not detected. Insert FAT32 card and tap Rescan.",
       "font_size": 16,
       "fg_color": "#FF7A7A",
-      "text_align": "left"
+      "text_align": "left",
+      "overflow": "ellipsis"
     },
     {
       "type": "label",
@@ -1224,7 +1227,8 @@
       "text": "No .nam or .namb files found in /sdcard root.",
       "font_size": 16,
       "fg_color": "#8A94A6",
-      "text_align": "left"
+      "text_align": "left",
+      "overflow": "ellipsis"
     },
     {
       "type": "layer",
