@@ -4,6 +4,14 @@ Bugs found and fixed in this repository. One entry per fix. Newest entry at the 
 
 ## Entries
 
+### 2026-12-01 — `Stack protection fault` in `model_worker` inside `nam_riscv_create_a2`
+
+- Symptom: Booting on `ESP32-P4` rev `v3.2` (`/dev/ttyACM0`) passed `nam_riscv_self_test` (`max_lsb_diff=0`) and mounted `/sdcard`, then panicked on Core 0 with `Guru Meditation Error: Core 0 panic'ed (Stack protection fault)` (`MCAUSE = 0x1b`) in task `model_worker` at the prologue of `nam_riscv_create_a2` (`nam_riscv_engine.cpp:1255`, `SP = 0x485f2df0` vs stack bounds `0x485f3188 - 0x485f7100`).
+- Root cause: `nam_riscv_create_a2` allocated `FloatA2Weights fw` (`9,216` B across 23 `LayerW` descriptors + `head_w[16][8]`), `nam_riscv_cal_blob_t cal` (`616` B), `alignas(64) float in_blk[64]`/`out_blk[64]` (`512` B), and GCC `-O2`-inlined `calibrate_a2` arrays (`steady_x[23][8]` `736` B, `Sx_cal`/`Sz_cal` `184` B) directly on the caller's stack (`~12.8 KiB` single frame), on top of `model_worker_task` + `perform_load` (`3 x 616` B cache blobs) + `nam_riscv_load_file` (`~3.7 KiB`). Adding `precal_target[128]` in `model_worker_task` pushed peak stack depth `920` B past `model_worker`'s `16,248` B PSRAM stack limit.
+- Fix: Heap-allocate `FloatA2Weights` (`std::unique_ptr<FloatA2Weights>`, routed to PSRAM) inside `nam_riscv_create_a2` (cutting stack frame by `9.2 KiB` for all callers), and raise `model_worker` PSRAM stack from `16 KiB` to `32 KiB` (`remote_worker` to `16 KiB` PSRAM, `0` B internal `L2MEM` cost).
+- Files: `components/nam_riscv/nam_riscv_engine.cpp`, `main/model_store.cpp`, `main/remote_load.cpp`, `ARCHITECTURE.md`
+- Validation: `idf.py build` passes; `riscv32-esp-elf-objdump` confirms `nam_riscv_create_a2` prologue stack frame dropped from `~12.8 KiB` to `1,344` B (`addi sp,sp,-1344`, `< 5 KiB` total call-chain depth inside `32 KiB` PSRAM stack). Hardware re-flash validation pending.
+
 ### 2026-11-28 — `NAM` and `CAB` selector names and browser header top-aligned in `ESP-GSP`
 
 - Symptom: On the `1024x600` `ESP-GSP` main rack and `/sdcard` browser modals, the `NAM` model name (`nam_lbl_*`), `CAB` IR name (`ir_lbl_*`), and browser modal header (`modal_hdr_lbl`) rendered pushed against the top edge of their boxes (`top = 4 px`, `bottom = 30 px` inside `46 px` selector fields; `top = 2 px`, `bottom = 26 px` in the `48 px` modal header).

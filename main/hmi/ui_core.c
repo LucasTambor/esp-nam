@@ -1205,6 +1205,38 @@ static void set_tel_line_if_changed(ui_core_t *core, int idx, const char *line)
     }
 }
 
+static void sync_remote_header_controls(ui_core_t *core, const ui_remote_status_t *rem)
+{
+    const ui_backend_t *be = core->backend;
+    if (!be->caps.has_remote_load) {
+        return;
+    }
+
+    const int btn_state = rem->transitioning ? 1 : (rem->active ? 2 : 0);
+    if (btn_state != core->last_remote_btn_state) {
+        core->last_remote_btn_state = btn_state;
+        if (btn_state == 2) {
+            (void)gsp_main_remote_load_lbl_set_text(core->ui, "Stop Web Load");
+            (void)gsp_main_remote_load_btn_set_color_rgb888(core->ui, 0x15362CU);
+            (void)gsp_main_theme_set_remote_load_border_rgb888(core->ui, 0x3AD29FU);
+        } else if (btn_state == 1) {
+            (void)gsp_main_remote_load_lbl_set_text(core->ui, "Switching...");
+            (void)gsp_main_remote_load_btn_set_color_rgb888(core->ui, 0x222938U);
+            (void)gsp_main_theme_set_remote_load_border_rgb888(core->ui, 0x6E7C94U);
+        } else {
+            (void)gsp_main_remote_load_lbl_set_text(core->ui, "Web Load");
+            (void)gsp_main_remote_load_btn_set_color_rgb888(core->ui, 0x1B2432U);
+            (void)gsp_main_theme_set_remote_load_border_rgb888(core->ui, 0x2EA8FFU);
+        }
+    }
+
+    const char *hdr = (rem->active || rem->transitioning) ? "ESP-NAM Remote Web Loader" : "ESP-NAM Engine & Telemetry";
+    if (strcmp(hdr, core->last_settings_hdr) != 0) {
+        snprintf(core->last_settings_hdr, sizeof(core->last_settings_hdr), "%s", hdr);
+        (void)gsp_main_settings_hdr_lbl_set_text(core->ui, hdr);
+    }
+}
+
 static void update_settings_modal_text(ui_core_t *core, const ui_dsp_stats_t *st)
 {
     if (!core->settings_open) {
@@ -1212,6 +1244,73 @@ static void update_settings_modal_text(ui_core_t *core, const ui_dsp_stats_t *st
     }
 
     const ui_backend_t *be = core->backend;
+    ui_remote_status_t rem = {0};
+    if (be->caps.has_remote_load && be->get_remote_status != NULL) {
+        be->get_remote_status(be->ctx, &rem);
+    }
+    sync_remote_header_controls(core, &rem);
+
+    if (rem.active || rem.transitioning) {
+        char line[224];
+        snprintf(line, sizeof(line), "Mode:               %s",
+                 rem.transitioning ? "SWITCHING REMOTE LOAD STATE (updating radio & DSP...)"
+                                   : "REMOTE LOAD STATE ACTIVE  (NAM DSP paused - dry passthrough)");
+        set_tel_line_if_changed(core, 0, line);
+
+        if (rem.open_auth) {
+            snprintf(line, sizeof(line), "Step 1 - Wi-Fi:     Connect phone or PC to network \"%s\"  (Open AP)",
+                     rem.ssid[0] != '\0' ? rem.ssid : "ESP-NAM");
+        } else {
+            snprintf(line, sizeof(line),
+                     "Step 1 - Wi-Fi:     Connect phone or PC to network \"%s\"  (WPA2 Pass: %s)",
+                     rem.ssid[0] != '\0' ? rem.ssid : "ESP-NAM", rem.password);
+        }
+        set_tel_line_if_changed(core, 1, line);
+
+        snprintf(line, sizeof(line),
+                 "Step 2 - Browser:   Open  http://%s  to upload .nam / .namb / .wav files",
+                 rem.ip_addr[0] != '\0' ? rem.ip_addr : "192.168.4.1");
+        set_tel_line_if_changed(core, 2, line);
+
+        if (rem.sd_mounted) {
+            snprintf(line, sizeof(line),
+                     "Clients & Storage:  %d client%s connected   |   /sdcard free: %.1f MB   |   Uploaded: %d",
+                     rem.sta_count, rem.sta_count == 1 ? "" : "s", rem.sd_free_mb, rem.uploaded_count);
+        } else {
+            snprintf(line, sizeof(line),
+                     "Clients & Storage:  %d client%s connected   |   MicroSD NOT MOUNTED (insert FAT32 card)",
+                     rem.sta_count, rem.sta_count == 1 ? "" : "s");
+        }
+        set_tel_line_if_changed(core, 3, line);
+
+        snprintf(line, sizeof(line), "Resume Targets:     NAM: %.38s   |   CAB: %.38s",
+                 rem.target_model[0] != '\0' ? rem.target_model : "none",
+                 rem.target_ir[0] != '\0' ? rem.target_ir : "none");
+        set_tel_line_if_changed(core, 4, line);
+
+        if (rem.uploading) {
+            snprintf(line, sizeof(line), "Transfer Status:    Uploading %.36s (%lu / %lu KB - %d%%)",
+                     rem.upload_name, (unsigned long)rem.upload_rx_kb, (unsigned long)rem.upload_total_kb,
+                     rem.upload_pct);
+        } else if (rem.calibrating && rem.cal_stage[0] != '\0') {
+            snprintf(line, sizeof(line), "Calibration:        %s", rem.cal_stage);
+        } else {
+            snprintf(line, sizeof(line),
+                     "Transfer Status:    Ready - waiting for browser upload (tap Stop Web Load when done)");
+        }
+        set_tel_line_if_changed(core, 5, line);
+
+        for (int i = 0; i < 5; ++i) {
+            if (i < rem.log_count && rem.logs[i][0] != '\0') {
+                snprintf(line, sizeof(line), "Log:  %s", rem.logs[i]);
+            } else {
+                line[0] = '\0';
+            }
+            set_tel_line_if_changed(core, 6 + i, line);
+        }
+        return;
+    }
+
     ui_model_info_t info = {0};
     ui_ir_info_t ir_info = {0};
     ui_uac_status_t uac = {0};
@@ -1755,10 +1854,32 @@ static void handle_queued_cmd(ui_core_t *core, ui_cmd_t cmd)
         break;
     }
 
-    case GSP_MAIN_ACTION_SETTINGS_CLOSED:
+    case GSP_MAIN_ACTION_SETTINGS_CLOSED: {
         core->settings_open = false;
         core->tick_div = 0U;
+        if (be->caps.has_remote_load && be->get_remote_status != NULL && be->request_remote_mode != NULL) {
+            ui_remote_status_t rem = {0};
+            be->get_remote_status(be->ctx, &rem);
+            if (rem.active || rem.transitioning) {
+                be->request_remote_mode(be->ctx, false);
+            }
+        }
         break;
+    }
+
+    case GSP_MAIN_ACTION_REMOTE_LOAD_CLICK: {
+        if (be->caps.has_remote_load && be->get_remote_status != NULL && be->request_remote_mode != NULL) {
+            ui_remote_status_t rem = {0};
+            be->get_remote_status(be->ctx, &rem);
+            if (!rem.transitioning) {
+                be->request_remote_mode(be->ctx, !rem.active);
+            }
+            ui_dsp_stats_t st = {0};
+            be->get_dsp_stats(be->ctx, &st);
+            update_settings_modal_text(core, &st);
+        }
+        break;
+    }
 
     case GSP_MAIN_ACTION_SETTINGS_RESET_CLICK: {
         if (be->reset_perf_stats != NULL) {
@@ -1817,6 +1938,8 @@ esp_gsp_err_t ui_core_init(ui_core_t *core, esp_gsp_handle_t ui, const ui_backen
     core->last_ir_color_slot = BAR_COLOR_IDLE;
     core->last_ir_border = 0x262F3FU;
     core->last_ir_meta_border = 0x262F3FU;
+    core->last_remote_btn_state = -1;
+    snprintf(core->last_settings_hdr, sizeof(core->last_settings_hdr), "ESP-NAM Engine & Telemetry");
 
     ui_dsp_stats_t init_st = {0};
     backend->get_dsp_stats(backend->ctx, &init_st);
@@ -1900,6 +2023,9 @@ esp_gsp_err_t ui_core_init(ui_core_t *core, esp_gsp_handle_t ui, const ui_backen
     }
     if (!backend->caps.has_usb_audio) {
         (void)gsp_main_usb_ch_btn_set_visible(ui, false);
+    }
+    if (!backend->caps.has_remote_load) {
+        (void)gsp_main_remote_load_wrap_set_visible(ui, false);
     }
     if (!backend->caps.has_codec || !backend->caps.has_usb_audio) {
         (void)gsp_main_in_route_btn_set_enabled(ui, false);

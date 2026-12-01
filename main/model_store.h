@@ -84,6 +84,21 @@ int model_store_list(void);
 /* Console `model [file.nam|<index>|none]`: synchronous wrapper over background worker. */
 int model_store_load(const char *name);
 
+typedef void (*model_store_precal_done_fn)(void *ctx, const char *name, bool ok, int channels, float rms_error,
+                                           const char *err_msg);
+
+/* Unload active L2MEM model for Remote Load State without erasing NVS; returns prior model name ("none" if empty). */
+esp_err_t model_store_suspend_for_remote(char *saved_name_out, size_t len);
+
+/* Queue idle-state .p4cache / .lite.p4cache calibration on model_worker and free temporary L2MEM immediately. */
+esp_err_t model_store_request_precalibrate(const char *name, model_store_precal_done_fn cb, void *cb_ctx);
+
+/* Drop pending pre-calibrations and wait until model_worker finishes any in-flight step. */
+void model_store_drain_remote_precal(void);
+
+/* Reload target model ("none" to stay unloaded) on exit from Remote Load State and apply restore_bypass (0 or 1). */
+esp_err_t model_store_resume_from_remote(const char *target_name, int restore_bypass, bool wait_sync);
+
 #ifdef __cplusplus
 }
 #endif

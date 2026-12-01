@@ -73,6 +73,10 @@ bool nam_riscv_self_test(int *out_max_lsb_diff);
 esp_err_t nam_riscv_inspect_file(const char *path, float slim_value, nam_riscv_meta_t *out_meta, char *err_buf,
                                  size_t err_len);
 
+/* Lightweight in-RAM inspection of a .nam JSON or .namb binary buffer before writing to storage. */
+esp_err_t nam_riscv_inspect_buffer(const void *data, size_t size, bool is_namb, float slim_value,
+                                   nam_riscv_meta_t *out_meta, char *err_buf, size_t err_len);
+
 /* Parse a .nam or .namb file, calibrate (or restore `cached_cal` on CRC32+channel match), and build L2MEM PIE engine. */
 esp_err_t nam_riscv_load_file(const char *path, float slim_value, const nam_riscv_cal_blob_t *cached_cal,
                               nam_riscv_cal_blob_t *out_cal, nam_riscv_yield_fn yield_fn,

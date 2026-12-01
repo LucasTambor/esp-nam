@@ -128,9 +128,10 @@ Two full-chain bypass paths are supported:
 | `gt911_poll` | Core 0 | `6` | `3 KiB` PSRAM | `100 Hz` (`10 ms`) `GT911` `I2C1` poller with sub-frame tap latch and `1024x600` logical coordinate map |
 | `hmi_worker` | Core 0 | `5` | `8 KiB` PSRAM | Application UI worker draining non-blocking GSP events, `30 Hz` telemetry/meters/marquee, and async setters |
 | `uac_mgr` | Core 0 | `4` | `6 KiB` PSRAM | Async UAC 1.0 / 2.0 enumeration, `48 kHz` clock & alt selection, EP0 volume/mute, hot-unplug teardown |
-| `model_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
+| `model_worker` | Core 0 | `3` | `32 KiB` PSRAM | Async `.nam`/`.namb` parsing, `NAM-P4` scale calibration, `.p4cache` I/O, cooperative prewarm |
 | `ir_worker` | Core 0 | `3` | `16 KiB` PSRAM | Async `.wav` decoding, `esp_ae_rate_cvt` resampling, passband normalization |
 | `sd_worker` | Core 0 | `3` | `6 KiB` PSRAM | Background SDMMC Slot 0 mount, capacity probe, and `O(N)` RAM file-catalog refresh |
+| `remote_worker` / `httpd` | Core 0 | `3` / `4` | `16 + 16 KiB` PSRAM | On-demand `Load State` coordinator & HTTP SoftAP uploader (`ESP32-C6` stopped during Play Mode) |
 | `console_repl` | Core 0 | `2` | `8 KiB` Internal | Interactive `nam>` shell over USB Serial/JTAG |
 | `nvs_flush` | Core 0 | `1` | `3 KiB` Internal | `400 ms` coalesced NVS writer for knob and switch changes |
 
@@ -281,6 +282,7 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
 | `CONFIG_ESP_NAM_M144_CTRL` | `y` | `ESP_NAM_CODEC` | Omits `audio_module` (`STM32G030` `0x33` electret bias & jack controller) for standalone `ES8388` boards |
 | `CONFIG_ESP_NAM_USB_AUDIO` | `y` | `SOC_USB_OTG_SUPPORTED` | Omits `uac_audio` & `main/usb_audio.c`, freeing 6 USB tasks (`30 KiB` PSRAM stacks) and `8 KiB` `L2MEM` SPSC rings |
 | `CONFIG_ESP_NAM_SDCARD` | `y` | `IDF_TARGET_ESP32P4` | Omits `main/sdcard.c` (`sd_worker` and `SDMMC` Slot 0 mount) |
+| `CONFIG_ESP_NAM_REMOTE_LOAD` | `y` | `IDF_TARGET_ESP32P4 && ESP_NAM_SDCARD` | Omits `components/web_loader`, `main/remote_load.cpp`, `esp_wifi_remote`/`esp_hosted` SoftAP stack, and Gear screen `Web Load` control |
 | `CONFIG_ESP_NAM_NOISE_GATE` | `y` | — | Bypasses Core 0 input envelope noise gate; disables `Threshold` / `Noise Gate` controls |
 | `CONFIG_ESP_NAM_CAB_IR` | `y` | — | Omits `cab_ir` & `main/ir_store.cpp`, freeing `~8.5 KiB` `L2MEM` FIR buffers and the `16 KiB` `ir_worker` task |
 | `CONFIG_ESP_NAM_CAB_IR_MAX_TAPS` | `1024` | `ESP_NAM_CAB_IR` | Caps FIR length (`128..2048`, aligned to 8 taps) to scale CPU cycles and `L2MEM` footprint |
@@ -308,10 +310,12 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
 | `es8388_audio` | library | `components/es8388_audio` | `ES8388` probe + full-duplex `I2S` setup, `5 mA` pad damping, `180°` sleeve cancellation, `hw_bypass` |
 | `audio_module` | library | `components/audio_module` | `M144` `STM32G030` (`0x33`) mic pull-up control and headphone jack detection |
 | `uac_audio` | library | `components/uac_audio` | Taskless `OTG_HS` + UAC 1.0 / 2.0 (`FS`/`HS`, `48 kHz`, `16/24/32-bit`) engine, `L2MEM` SPSC rings, PI drift resampler |
+| `web_loader` | library | `components/web_loader` | Callback-driven `esp_http_server` (`PSRAM` stack) + embedded drag-and-drop SPA for `.nam`/`.namb`/`.wav` management |
 | `main` / `board_audio` | app | `main/main.cpp`, `main/board_audio.c` | Codec-optional boot, `J1` pin map, `I2C1` pull-ups + `175 ns` HW glitch filter |
 | `usb_audio` | app | `main/usb_audio.{h,c}` | Owns `usb_lib`, `uac_cls`, `uac2_cls`, `uac_rx`, `uac_tx`, and `uac_mgr` FreeRTOS tasks on Core 0 (PSRAM stacks) |
 | `audio_task` | app | `main/audio_task.cpp` | Dual-core real-time pipeline, `I2S`/`USB` I/O router, `esp_timer` fallback pacer, Gate, EQ, Trim |
 | `model_store` / `ir_store` | app | `main/model_store.cpp`, `main/ir_store.cpp` | Async `/sdcard` scanners/loaders, `.p4cache` & `.lite.p4cache` persistence, NVS `nam/model` & `nam/ir` |
+| `remote_load` | app | `main/remote_load.{h,cpp}` | On-demand `Load State` coordinator, lazy `ESP32-C6` SoftAP (`192.168.4.1`), PSRAM-to-`/sdcard` atomic commits, event log |
 | `dsp_settings` / `sdcard` | app | `main/dsp_settings.c`, `main/sdcard.c` | `400 ms` debounced NVS settings writer; mutex-guarded SDMMC Slot 0 manager |
 | `display_init` / `ui_core` / `ui` | app | `main/hmi/*`, `scenes/*`, `pc/*` | `esp_display_present` MIPI-DSI + `100 Hz` `GT911` logical mapper, AOT `1024x600` `ESP-GSP` RGB565 scene, non-blocking `hmi_worker`, and PC `sim_bridge` simulator |
 | `console` | app | `main/console.cpp` | USB Serial/JTAG `nam>` REPL and `stats` diagnostics |
@@ -325,7 +329,9 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
   - `espressif/esp_audio_effects` (`^1.4.5`): Hardware-optimized `esp_ae_eq` biquad cascade and `esp_ae_rate_cvt` polyphase sample-rate converter.
   - `espressif/esp-gsp` (`^1.10.4`) & `espressif/esp_display_present` (`^1.2.3`): Ahead-of-time compiled JSON/SVG/font UI bundle (`Xesppie` + `PPA` accelerated RGB565 rendering), `TRIPLE_PARTIAL` MIPI-DSI presentation, and native host `sim_bridge` preview.
   - `espressif/usb` (`^1.6.1`) & `espressif/usb_host_uac` (`^1.5.0`): Official `OTG_HS` USB Host Library (with hub support and custom `DFIFO` sizing) and UAC 1.0 isochronous audio class driver (`subframe_size`-aware `16/24/32-bit` PCM).
+  - `espressif/esp_wifi_remote` (`>=0.10,<2.0`) & `espressif/esp_hosted` (`~2`): Official `ESP32-P4` -> onboard `ESP32-C6-MINI-1` (`SDMMC Slot 1`) SoftAP transport used exclusively inside the on-demand `Load State`.
 - **Rejected**:
+  - `NimBLE` BLE GATT file transfer (`Option 1`): Companion `ESP32-C6` lacks Classic BT SPP (`BR/EDR`), BLE 5.0 GATT is `10..20x` slower (`~60..100 KB/s`), cannot self-host an upload UI without an external app/HTTPS page, and Web Bluetooth is unsupported on iOS Safari.
   - `averyy/usb_host_uac2` (`0.2.0`): Targets `esp32s3` Full-Speed (`1 ms` frames) only and rejects `125 us` High-Speed microframe endpoints on `OTG_HS`.
   - `bsp_audio_init` / `bsp_audio_codec_*`: Targets the onboard mono `ES8311` (`I2S_NUM_1`) and `NS4150B` speaker PA rather than external stereo `M144` `ES8388` on `J1`.
   - `espp/audio`: Pulls an unnecessary C++ framework where `esp_codec_dev` provides direct codec access.
@@ -339,6 +345,9 @@ Under `ESP-NAM Configuration`, every peripheral interface and DSP stage can be e
 - **Non-Blocking Callbacks & `hmi_worker` Application Task**: Framework callbacks (`esp_gsp_on_event`, `esp_gsp_set_pointer_observer`, `esp_gsp_canvas_draw_cb_t`, `esp_gsp_list_bind_cb_t`) never block, allocate, or touch VFS/NVS/heap metadata; they push compact commands to a lock-free SPSC ring waking `hmi_worker` (Core 0, prio 5, PSRAM stack). `hmi_worker` owns product state, `30 Hz` telemetry/meters/circular-marquee stepping, double-buffered PSRAM file catalog snapshots, and asynchronous generated `gsp_main_*_set_*()` submissions (`esp_gsp_flush()` is reserved strictly for `ui_stop()` teardown after halting external producers).
 - **Canvas Peak Meters, Hybrid Rotary Knobs & PC Simulator (`pc/`)**: `IN`/`OUT` peak meters render 24 rounded RGB565 segments via `esp_gsp_canvas_set_draw_cb` with sub-rectangle `esp_gsp_canvas_invalidate_dirty()` updates, while `FPS` is sampled over a `1 s` window from `esp_gsp_frame_count()` deltas. Portable `main/hmi/ui_core.c` compiles unchanged into both ESP32-P4 firmware and the native PC `sim_bridge` target (`./scripts/preview_ui.sh --browser` or `--screenshots`).
 - **Safe Engine Hot-Swap (`s_swap_mutex`)**: Loading or clearing either a `.nam` model (`model_worker`) or a `.wav` Cabinet IR (`ir_worker`) acquires `s_swap_mutex`, raises `s_hold`, waits until both `s_stage_a_busy` and `s_stage_b_busy` clear (`<= 1.33 ms`, while `audio_task` outputs clean dry PCM), swaps pointers and resets filter delay lines, resets cycle counters, and releases `s_hold`.
+- **On-Demand Web SoftAP Remote `Load State` (`components/web_loader`, `main/remote_load`)**:
+  - **Play Mode Isolation**: `esp_wifi_init()` is deferred until the user enters `Load State` (`Web Load` button in Gear screen `settings_modal` or `nam> remote on`). In Play Mode, `ESP32-C6` SoftAP and `httpd` are stopped (`0` `SDMMC Slot 1` ISRs, `0%` CPU overhead, `0` RF TX rail noise).
+  - **`L2MEM` Handoff & `SDHOST` Contention Avoidance**: Entering `Load State` unloads the `157.6 KiB` `nam_riscv` `L2MEM` arena (keeping click-free dry passthrough) to give `esp_hosted` SDIO ample DMA headroom (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`, cold `.text` kept in PSRAM XIP). Because `SDMMC Slot 0` (`/sdcard`) and `Slot 1` (`ESP32-C6`) share one `SDHOST` controller mutex, uploads buffer completely in `32 MB` Hex PSRAM (`<= 4 MiB`), validate in RAM (`nam_riscv_inspect_buffer` / `cab_ir_inspect_wav_buffer`), and then commit sequentially to `/sdcard/_upload.tmp` -> `fsync` -> `rename()`, followed by idle `.p4cache`/`.lite.p4cache` pre-calibration. SoftAP DHCP (`192.168.4.1`) omits Router/DNS options (`3`/`6`) so phones retain 4G/5G connectivity while uploading.
 
 ---
 

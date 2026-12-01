@@ -48,6 +48,10 @@ bool cab_ir_self_test(float *out_max_abs_err);
 esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, cab_ir_t **out_ir,
                           cab_ir_meta_t *out_meta, char *err_buf, size_t err_buf_len);
 
+/* Lightweight zero-allocation validation of a RIFF/WAVE buffer in memory before saving to storage. */
+esp_err_t cab_ir_inspect_wav_buffer(const void *data, size_t size, cab_ir_meta_t *out_meta, char *err_buf,
+                                    size_t err_buf_len);
+
 /* Create a cab_ir_t directly from mono float taps (already at target sample rate). */
 esp_err_t cab_ir_create_from_taps(const float *taps, size_t tap_count, uint32_t sample_rate_hz, bool normalize_passband,
                                   cab_ir_t **out_ir, cab_ir_meta_t *out_meta);

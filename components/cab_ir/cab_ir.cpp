@@ -695,6 +695,120 @@ esp_err_t cab_ir_load_wav(const char *wav_path, uint32_t target_sample_rate_hz, 
     return ESP_OK;
 }
 
+esp_err_t cab_ir_inspect_wav_buffer(const void *data, size_t size, cab_ir_meta_t *out_meta, char *err_buf,
+                                    size_t err_buf_len)
+{
+    auto fail = [&](esp_err_t code, const char *msg) -> esp_err_t {
+        if (err_buf != nullptr && err_buf_len > 0) {
+            std::snprintf(err_buf, err_buf_len, "%s", msg);
+        }
+        return code;
+    };
+
+    if (err_buf != nullptr && err_buf_len > 0) {
+        err_buf[0] = '\0';
+    }
+    if (data == nullptr || out_meta == nullptr) {
+        return fail(ESP_ERR_INVALID_ARG, "Invalid WAV buffer arguments");
+    }
+    std::memset(out_meta, 0, sizeof(*out_meta));
+    if (size < 44u) {
+        return fail(ESP_FAIL, "Missing RIFF/WAVE header");
+    }
+
+    const uint8_t *buf = static_cast<const uint8_t *>(data);
+    if (std::memcmp(buf, "RIFF", 4) != 0 || std::memcmp(buf + 8, "WAVE", 4) != 0) {
+        return fail(ESP_FAIL, "Expected RIFF/WAVE header");
+    }
+    const size_t riff_end =
+        std::min<size_t>(size, static_cast<size_t>(read_u32_le(buf + 4, 4)) + 8u);
+
+    bool have_fmt = false;
+    bool have_data = false;
+    uint32_t format = 0, channels = 0, rate = 0, align = 0, bits = 0, data_size = 0;
+    size_t data_pos = 0;
+
+    for (size_t pos = 12u; pos + 8u <= riff_end;) {
+        const uint8_t *chdr = buf + pos;
+        const uint32_t csize = read_u32_le(chdr + 4, 4);
+        const size_t padded = static_cast<size_t>(csize) + (csize & 1u);
+        pos += 8u;
+        if (csize > size - pos) {
+            return fail(ESP_FAIL, "Truncated RIFF chunk");
+        }
+
+        if (std::memcmp(chdr, "fmt ", 4) == 0) {
+            if (have_fmt || csize < 16u) {
+                return fail(ESP_FAIL, "Invalid WAV fmt chunk");
+            }
+            const uint8_t *fmt = buf + pos;
+            format = read_u32_le(fmt, 2);
+            channels = read_u32_le(fmt + 2, 2);
+            rate = read_u32_le(fmt + 4, 4);
+            align = read_u32_le(fmt + 12, 2);
+            bits = read_u32_le(fmt + 14, 2);
+
+            if (format == 65534u) {
+                static const uint8_t kGuidTail[12] = {0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71};
+                if (csize < 40u || std::memcmp(fmt + 28, kGuidTail, sizeof(kGuidTail)) != 0) {
+                    return fail(ESP_ERR_NOT_SUPPORTED, "Unsupported extensible WAV subtype");
+                }
+                const uint32_t valid_bits = read_u32_le(fmt + 18, 2);
+                format = read_u32_le(fmt + 24, 4);
+                if (valid_bits == 0 || valid_bits > bits || (format == 3u && valid_bits != bits)) {
+                    return fail(ESP_FAIL, "Invalid extensible WAV valid_bits");
+                }
+            }
+            if (channels < 1u || channels > 8u || rate < 8000u || rate > 192000u ||
+                !((format == 1u && (bits == 16u || bits == 24u || bits == 32u)) || (format == 3u && bits == 32u)) ||
+                align != channels * (bits / 8u)) {
+                return fail(ESP_ERR_NOT_SUPPORTED, "WAV must be 8..192 kHz 16/24/32-bit PCM or 32-bit float");
+            }
+            have_fmt = true;
+        } else if (std::memcmp(chdr, "data", 4) == 0) {
+            if (!have_fmt) {
+                return fail(ESP_FAIL, "WAV data chunk precedes fmt");
+            }
+            data_pos = pos;
+            data_size = csize;
+            have_data = true;
+            break;
+        }
+
+        if (padded > riff_end - pos) {
+            break;
+        }
+        pos += padded;
+    }
+
+    if (!have_fmt || !have_data || data_size < align || data_pos + data_size > size) {
+        return fail(ESP_FAIL, "Missing or truncated WAV sample data");
+    }
+
+    const size_t total_frames = data_size / align;
+    if (format == 3u) {
+        const size_t check_frames = std::min<size_t>(total_frames, CAB_IR_MAX_TAPS + 256u);
+        for (size_t f = 0; f < check_frames; ++f) {
+            const uint32_t raw = read_u32_le(buf + data_pos + f * align, 4);
+            float sample = 0.0f;
+            std::memcpy(&sample, &raw, sizeof(sample));
+            if (!std::isfinite(sample)) {
+                return fail(ESP_FAIL, "Non-finite float sample in WAV");
+            }
+        }
+    }
+
+    out_meta->raw_frames = static_cast<uint32_t>(total_frames);
+    out_meta->wav_sample_rate_hz = static_cast<double>(rate);
+    out_meta->wav_channels = static_cast<int>(channels);
+    out_meta->resampled = (rate != 48000u);
+    const size_t est_48k =
+        static_cast<size_t>(std::max(1.0, std::floor(static_cast<double>(total_frames) * 48000.0 / rate)));
+    out_meta->resampled_frames = static_cast<uint32_t>(est_48k);
+    out_meta->active_taps = static_cast<uint32_t>(std::min<size_t>(est_48k, CAB_IR_MAX_TAPS));
+    return ESP_OK;
+}
+
 void cab_ir_free(cab_ir_t *ir)
 {
     if (ir == nullptr) {

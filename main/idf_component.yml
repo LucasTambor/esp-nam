@@ -19,3 +19,11 @@ dependencies:
     version: "^1.5.0"
     rules:
       - if: "target in [esp32p4, esp32s3, esp32s2, esp32h4]"
+  espressif/esp_wifi_remote:
+    version: ">=0.10,<2.0"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_hosted:
+    version: "~2"
+    rules:
+      - if: "target in [esp32p4]"

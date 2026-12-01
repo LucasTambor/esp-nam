@@ -21,6 +21,10 @@ if(CONFIG_ESP_NAM_SDCARD)
     list(APPEND main_srcs "sdcard.c")
 endif()
 
+if(CONFIG_ESP_NAM_REMOTE_LOAD)
+    list(APPEND main_srcs "remote_load.cpp")
+endif()
+
 if(CONFIG_ESP_NAM_USB_AUDIO)
     list(APPEND main_srcs "usb_audio.c")
 endif()
@@ -63,6 +67,11 @@ if(IDF_TARGET STREQUAL "esp32p4")
         espressif__esp32_p4_function_ev_board_noglib
         espressif__esp_lcd_touch_gt911
         esp_lcd
+        web_loader
+        esp_wifi
+        esp_netif
+        esp_event
+        lwip
     )
 endif()
 

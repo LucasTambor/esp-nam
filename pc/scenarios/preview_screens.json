@@ -4,7 +4,8 @@
   "checks": [
     "nam browser opens and closes",
     "ir browser opens and closes",
-    "settings modal opens and closes"
+    "settings modal opens and closes",
+    "remote web load toggles in gear screen"
   ],
   "steps": [
     { "action": "wait_visible", "name": "rack", "visible": true, "max_frames": 60 },
@@ -26,6 +27,8 @@
     { "action": "tap", "name": "gear_btn", "callbacks": ["settings_open"] },
     { "action": "wait_visible", "name": "settings_modal", "visible": true, "max_frames": 120, "check": "settings modal opens and closes" },
     { "action": "screenshot", "file": "04_settings_telemetry.png" },
+    { "action": "tap", "name": "remote_load_btn", "callbacks": ["remote_load_click"], "check": "remote web load toggles in gear screen" },
+    { "action": "screenshot", "file": "05_settings_web_load.png" },
     { "action": "tap", "name": "settings_close_btn", "callbacks": ["settings_closed"] },
     { "action": "wait_visible", "name": "settings_modal", "visible": false, "max_frames": 60, "check": "settings modal opens and closes" }
   ]

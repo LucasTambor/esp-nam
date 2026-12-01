@@ -57,6 +57,49 @@ menu "ESP-NAM Configuration"
                 Background SDMMC Slot 0 mounting and directory cataloging at
                 /sdcard for .nam, .namb, .p4cache, and .wav files.
 
+        config ESP_NAM_REMOTE_LOAD
+            bool "Remote Web Model & IR Loader (Wi-Fi SoftAP)"
+            depends on IDF_TARGET_ESP32P4 && ESP_NAM_SDCARD
+            default y
+            help
+                On-demand Remote Load State serving an embedded drag-and-drop
+                HTTP uploader (192.168.4.1) over the companion ESP32-C6 Wi-Fi
+                SoftAP (esp_wifi_remote + esp_hosted on SDMMC Slot 1). Radio and
+                HTTP server stay stopped during Play Mode for zero CPU, L2MEM,
+                or RF rail impact.
+
+        config ESP_NAM_WIFI_SSID
+            string "Remote Loader SoftAP SSID"
+            depends on ESP_NAM_REMOTE_LOAD
+            default "ESP-NAM"
+            help
+                Wi-Fi SoftAP SSID broadcast while Remote Load State is active.
+
+        config ESP_NAM_WIFI_PASS
+            string "Remote Loader SoftAP Password (empty = Open)"
+            depends on ESP_NAM_REMOTE_LOAD
+            default ""
+            help
+                WPA2-PSK password (8..63 characters) for the ESP-NAM SoftAP, or
+                empty string for an open local access point.
+
+        config ESP_NAM_WIFI_CHANNEL
+            int "Remote Loader SoftAP Channel"
+            depends on ESP_NAM_REMOTE_LOAD
+            range 1 11
+            default 6
+            help
+                2.4 GHz 802.11 channel used by the ESP-NAM SoftAP.
+
+        config ESP_NAM_UPLOAD_MAX_KB
+            int "Maximum Remote Upload File Size (KiB)"
+            depends on ESP_NAM_REMOTE_LOAD
+            range 256 8192
+            default 4096
+            help
+                Maximum .nam, .namb, or .wav upload payload staged in Hex PSRAM
+                before validation and atomic /sdcard write.
+
     endmenu
 
     menu "DSP Engine & Signal Chain"

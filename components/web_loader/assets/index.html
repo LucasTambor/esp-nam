@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP-NAM Remote Loader</title>
+<style>
+  :root {
+    --bg: #0D0F12;
+    --card: #161A22;
+    --panel: #0D1016;
+    --border: #262F3F;
+    --accent: #2EA8FF;
+    --accent-dim: #1B2432;
+    --text: #F2F6FA;
+    --muted: #8A94A6;
+    --ok: #3AD29F;
+    --err: #FF6B6B;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  .hdr {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; justify-content: space-between;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 18px; margin-bottom: 14px;
+  }
+  .title { font-size: 20px; font-weight: 600; letter-spacing: 0.4px; }
+  .sub { font-size: 13px; color: var(--muted); margin-top: 3px; }
+  .btn {
+    border: 1px solid var(--accent); background: var(--accent-dim);
+    color: var(--text); border-radius: 9px; padding: 9px 14px;
+    font-size: 13px; font-weight: 500; cursor: pointer;
+  }
+  .btn:hover { background: #233852; }
+  .btn-danger { border-color: #5A2B33; background: #241418; color: #FFA8A8; padding: 6px 10px; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; }
+  .btn-active { background: var(--accent); color: #081018; font-weight: 600; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px 18px; margin-bottom: 14px;
+  }
+  .drop {
+    border: 2px dashed #354763; border-radius: 12px;
+    background: var(--panel); padding: 26px 16px; text-align: center;
+    cursor: pointer; transition: border-color 0.15s;
+  }
+  .drop.drag { border-color: var(--accent); background: #121B28; }
+  .drop strong { color: var(--accent); }
+  .opt-row {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px; margin-top: 12px; font-size: 13px; color: var(--muted);
+  }
+  .prog-wrap { margin-top: 12px; display: none; }
+  .prog-bar { height: 8px; background: var(--panel); border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
+  .prog-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.1s; }
+  .msg { margin-top: 10px; font-size: 13px; min-height: 18px; }
+  .msg.ok { color: var(--ok); }
+  .msg.err { color: var(--err); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 680px) { .cols { grid-template-columns: 1fr; } }
+  .sec-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 15px; font-weight: 600; }
+  .list { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; max-height: 360px; overflow-y: auto; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 12px; border-bottom: 1px solid #1A202C; font-size: 13px;
+  }
+  .row:last-child { border-bottom: none; }
+  .fname { word-break: break-word; flex: 1; }
+  .meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .badge { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #173229; color: var(--ok); margin-left: 6px; }
+  .actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .empty { padding: 18px; color: var(--muted); font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div>
+      <div class="title">ESP-NAM Remote Loader</div>
+      <div class="sub" id="statusSub">Connecting to ESP32-P4...</div>
+    </div>
+    <button class="btn" id="exitBtn" type="button">Exit &amp; Resume Audio</button>
+  </div>
+
+  <div class="card">
+    <input type="file" id="fileInput" accept=".nam,.namb,.wav" multiple hidden>
+    <div class="drop" id="dropZone">
+      <div>Drop <strong>.nam</strong>, <strong>.namb</strong>, or <strong>.wav</strong> files here, or <strong>tap to browse</strong></div>
+      <div class="sub" style="margin-top:6px">WaveNet A2 (3ch / 8ch / Slimmable) amp captures &amp; 16/24/32-bit Cabinet IR WAVs</div>
+    </div>
+    <div class="opt-row">
+      <label><input type="checkbox" id="autoActivate" checked> Set uploaded model / IR active on resume</label>
+      <span id="calStatus"></span>
+    </div>
+    <div class="prog-wrap" id="progWrap">
+      <div class="prog-bar"><div class="prog-fill" id="progFill"></div></div>
+      <div class="sub" id="progText" style="margin-top:5px"></div>
+    </div>
+    <div class="msg" id="msgBox"></div>
+  </div>
+
+  <div class="cols">
+    <div class="card">
+      <div class="sec-hdr"><span>Amp Models (.nam / .namb)</span><span class="sub" id="namCount">0</span></div>
+      <div class="list" id="namList"><div class="empty">Loading...</div></div>
+    </div>
+    <div class="card">
+      <div class="sec-hdr"><span>Cabinet IRs (.wav)</span><span class="sub" id="irCount">0</span></div>
+      <div class="list" id="irList"><div class="empty">Loading...</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = { target_model: "none", target_ir: "none" };
+
+function showMsg(text, ok) {
+  const el = $("msgBox");
+  el.textContent = text;
+  el.className = "msg " + (ok ? "ok" : "err");
+}
+
+async function fetchStatus() {
+  try {
+    const r = await fetch("/api/status");
+    if (!r.ok) return;
+    const s = await r.json();
+    state.target_model = s.target_model || "none";
+    state.target_ir = s.target_ir || "none";
+    const sd = s.sd_mounted ? (`/sdcard free: ${s.sd_free_mb.toFixed(1)} MB`) : "MicroSD not mounted";
+    $("statusSub").textContent = `${sd}  |  Resume NAM: ${state.target_model}  |  CAB: ${state.target_ir}`;
+    $("calStatus").textContent = s.cal_stage ? s.cal_stage : "";
+  } catch (_) {}
+}
+
+function renderList(container, items, kind, activeName) {
+  container.innerHTML = "";
+  if (!items || items.length === 0) {
+    const d = document.createElement("div");
+    d.className = "empty";
+    d.textContent = "No files on /sdcard";
+    container.appendChild(d);
+    return;
+  }
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const left = document.createElement("div");
+    left.className = "fname";
+    const nm = document.createElement("div");
+    nm.textContent = it.name;
+    if (it.cached) {
+      const b = document.createElement("span");
+      b.className = "badge";
+      b.textContent = ".p4cache";
+      nm.appendChild(b);
+    }
+    const mt = document.createElement("div");
+    mt.className = "meta";
+    mt.textContent = `${it.kb} KB`;
+    left.appendChild(nm);
+    left.appendChild(mt);
+
+    const acts = document.createElement("div");
+    acts.className = "actions";
+    const isAct = activeName && activeName.toLowerCase() === it.name.toLowerCase();
+    const sel = document.createElement("button");
+    sel.className = "btn btn-sm" + (isAct ? " btn-active" : "");
+    sel.textContent = isAct ? "Selected" : "Use";
+    sel.onclick = () => selectFile(kind, it.name);
+
+    const del = document.createElement("button");
+    del.className = "btn btn-danger btn-sm";
+    del.textContent = "Del";
+    del.onclick = () => deleteFile(it.name);
+
+    acts.appendChild(sel);
+    acts.appendChild(del);
+    row.appendChild(left);
+    row.appendChild(acts);
+    container.appendChild(row);
+  }
+}
+
+async function fetchFiles() {
+  await fetchStatus();
+  try {
+    const r = await fetch("/api/files");
+    const j = await r.json();
+    if (!r.ok || j.ok === false) {
+      showMsg(j.error || "Could not read /sdcard", false);
+      return;
+    }
+    $("namCount").textContent = `${(j.models || []).length} files`;
+    $("irCount").textContent = `${(j.irs || []).length} files`;
+    renderList($("namList"), j.models || [], "model", state.target_model);
+    renderList($("irList"), j.irs || [], "ir", state.target_ir);
+  } catch (e) {
+    showMsg("Connection error fetching catalog", false);
+  }
+}
+
+async function selectFile(kind, name) {
+  const r = await fetch(`/api/select?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`, { method: "POST" });
+  const j = await r.json();
+  if (j.ok) {
+    showMsg(`Queued ${name} for resume`, true);
+    fetchFiles();
+  } else {
+    showMsg(j.error || "Select failed", false);
+  }
+}
+
+async function deleteFile(name) {
+  if (!confirm(`Delete "${name}" from /sdcard?`)) return;
+  const r = await fetch(`/api/file?name=${encodeURIComponent(name)}`, { method: "DELETE" });
+  const j = await r.json();
+  if (j.ok) {
+    showMsg(`Deleted ${name}`, true);
+    fetchFiles();
+  } else {
+    showMsg(j.error || "Delete failed", false);
+  }
+}
+
+function uploadOne(file, activate) {
+  return new Promise(resolve => {
+    const xhr = new XMLHttpRequest();
+    const url = `/api/upload?name=${encodeURIComponent(file.name)}&activate=${activate ? 1 : 0}`;
+    xhr.open("POST", url, true);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded * 100) / e.total);
+        $("progFill").style.width = pct + "%";
+        $("progText").textContent = `Uploading ${file.name} (${(e.loaded / 1024).toFixed(0)} / ${(e.total / 1024).toFixed(0)} KB - ${pct}%)`;
+      }
+    };
+    xhr.onload = () => {
+      let j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (_) {}
+      resolve({ ok: xhr.status === 200 && j.ok, msg: j.message || j.error || `HTTP ${xhr.status}` });
+    };
+    xhr.onerror = () => resolve({ ok: false, msg: "Network error during upload" });
+    xhr.send(file);
+  });
+}
+
+async function handleFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  $("progWrap").style.display = "block";
+  const activate = $("autoActivate").checked;
+  let okCnt = 0;
+  let lastMsg = "";
+  for (let i = 0; i < files.length; i++) {
+    $("progFill").style.width = "0%";
+    $("progText").textContent = `Preparing ${files[i].name}...`;
+    const res = await uploadOne(files[i], activate);
+    lastMsg = `${files[i].name}: ${res.msg}`;
+    if (res.ok) okCnt++;
+    else { showMsg(lastMsg, false); break; }
+  }
+  $("progWrap").style.display = "none";
+  if (okCnt === files.length) {
+    showMsg(files.length === 1 ? lastMsg : `Saved ${okCnt} files (${lastMsg})`, true);
+  }
+  await fetchFiles();
+}
+
+const dz = $("dropZone");
+dz.onclick = () => $("fileInput").click();
+$("fileInput").onchange = e => { handleFiles(e.target.files); e.target.value = ""; };
+dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
+dz.ondragleave = () => dz.classList.remove("drag");
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); handleFiles(e.dataTransfer.files); };
+
+$("exitBtn").onclick = async () => {
+  try {
+    await fetch("/api/exit", { method: "POST" });
+    $("statusSub").textContent = "Remote Load State stopped. Real-time audio resumed on ESP-NAM.";
+    showMsg("Disconnected SoftAP and resumed DSP engine.", true);
+  } catch (_) {}
+};
+
+fetchFiles();
+setInterval(fetchStatus, 1500);
+</script>
+</body>
+</html>

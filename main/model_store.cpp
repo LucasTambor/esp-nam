@@ -37,6 +37,8 @@ enum class ReqKind : uint8_t {
     LoadByName,
     StepDelta,
     SetSlim,
+    SuspendRemote,
+    ResumeRemote,
 };
 
 using ModelFileRow = char[MODEL_STORE_NAME_MAX + 1];
@@ -83,9 +85,19 @@ static uint32_t s_catalog_gen = 0;
 static ReqKind s_req_kind = ReqKind::None;
 static char s_req_name[MODEL_STORE_NAME_MAX + 1] = "";
 static int s_req_delta = 0;
+static int s_req_restore_bypass = 0;
 static float s_slim_target = 1.0f;
 static uint32_t s_req_seq = 0;
 static uint32_t s_done_seq = 0;
+static bool s_worker_busy = false;
+static char s_suspended_name[MODEL_STORE_NAME_MAX + 1] = "none";
+
+static constexpr int kPrecalQueueCap = 8;
+static char s_precal_queue[kPrecalQueueCap][MODEL_STORE_NAME_MAX + 1] = {};
+static int s_precal_count = 0;
+static bool s_precal_abort = false;
+static model_store_precal_done_fn s_precal_cb = nullptr;
+static void *s_precal_cb_ctx = nullptr;
 
 static float clamp01(float v)
 {
@@ -611,6 +623,127 @@ static void perform_step(int delta)
     perform_load(files[next_idx], false);
 }
 
+static void perform_suspend_remote(void)
+{
+    char cur[MODEL_STORE_NAME_MAX + 1] = "none";
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    if (s_info.loaded && valid_model_filename(s_info.name)) {
+        snprintf(cur, sizeof(cur), "%s", s_info.name);
+    }
+    xSemaphoreGive(s_state_lock);
+
+    if (strcmp(cur, "none") == 0) {
+        char nvs_cur[MODEL_STORE_NAME_MAX + 1] = "";
+        if (nvs_read_model(nvs_cur) && valid_model_filename(nvs_cur)) {
+            snprintf(cur, sizeof(cur), "%s", nvs_cur);
+        }
+    }
+
+    apply_cleared_state(false, true, nullptr);
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    snprintf(s_suspended_name, sizeof(s_suspended_name), "%s", cur);
+    xSemaphoreGive(s_state_lock);
+
+    ESP_LOGI(TAG, "suspended \"%s\" for remote load; heap internal %u spiram %u", cur,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+}
+
+static void perform_precalibrate(const char *name)
+{
+    if (!valid_model_filename(name)) {
+        return;
+    }
+
+    float slim_val = 1.0f;
+    model_store_precal_done_fn cb = nullptr;
+    void *cb_ctx = nullptr;
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    slim_val = s_slim_target;
+    cb = s_precal_cb;
+    cb_ctx = s_precal_cb_ctx;
+    s_info.loading = true;
+    s_info.loading_pct = 5;
+    snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", name);
+    snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Pre-calibrating %s...", name);
+    xSemaphoreGive(s_state_lock);
+
+    const std::string path_str = std::string(SDCARD_MOUNT_POINT) + "/" + name;
+    const std::string full_cache_path = path_str + ".p4cache";
+    const std::string lite_cache_path = path_str + ".lite.p4cache";
+
+    nam_riscv_cal_blob_t cached_full{};
+    nam_riscv_cal_blob_t cached_lite{};
+    const bool had_full = read_p4cache_file(full_cache_path, &cached_full);
+    const bool had_lite = read_p4cache_file(lite_cache_path, &cached_lite);
+    const nam_riscv_cal_blob_t *candidate_cache =
+        (slim_val < 0.5f) ? (had_lite ? &cached_lite : nullptr) : (had_full ? &cached_full : nullptr);
+
+    nam_riscv_meta_t meta{};
+    nam_riscv_cal_blob_t produced{};
+    nam_riscv_model_t *raw_model = nullptr;
+    char err_buf[96] = "";
+    const esp_err_t rc = nam_riscv_load_file(path_str.c_str(), slim_val, candidate_cache, &produced, worker_yield,
+                                             on_loading_progress, &raw_model, &meta, err_buf, sizeof(err_buf));
+    if (raw_model != nullptr) {
+        nam_riscv_free(raw_model);
+        raw_model = nullptr;
+    }
+
+    bool ok = (rc == ESP_OK);
+    if (ok) {
+        const bool cache_matched = (candidate_cache != nullptr) &&
+                                   (candidate_cache->channels == produced.channels) &&
+                                   (candidate_cache->weights_crc32 == produced.weights_crc32);
+        if (!cache_matched) {
+            const std::string &target_cache =
+                (meta.channels == NAM_RISCV_CHANNELS_LITE) ? lite_cache_path : full_cache_path;
+            write_p4cache_file(target_cache, produced);
+        }
+
+        /* For SlimmableContainer captures, also pre-build the companion 3ch/8ch cache if absent and not aborted. */
+        bool abort_now = false;
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        abort_now = s_precal_abort || (s_req_kind != ReqKind::None);
+        xSemaphoreGive(s_state_lock);
+
+        const float alt_slim = (slim_val < 0.5f) ? 1.0f : 0.0f;
+        const bool have_alt = (slim_val < 0.5f) ? had_full : had_lite;
+        if (meta.is_slimmable && !have_alt && !abort_now) {
+            nam_riscv_meta_t alt_meta{};
+            nam_riscv_cal_blob_t alt_prod{};
+            nam_riscv_model_t *alt_model = nullptr;
+            char alt_err[96] = "";
+            if (nam_riscv_load_file(path_str.c_str(), alt_slim, nullptr, &alt_prod, worker_yield, on_loading_progress,
+                                    &alt_model, &alt_meta, alt_err, sizeof(alt_err)) == ESP_OK) {
+                if (alt_model != nullptr) {
+                    nam_riscv_free(alt_model);
+                }
+                const std::string &alt_cache =
+                    (alt_meta.channels == NAM_RISCV_CHANNELS_LITE) ? lite_cache_path : full_cache_path;
+                write_p4cache_file(alt_cache, alt_prod);
+            } else if (alt_model != nullptr) {
+                nam_riscv_free(alt_model);
+            }
+        }
+    }
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_info.loading = false;
+    s_info.loading_pct = 0;
+    s_info.pending_name[0] = '\0';
+    s_info.loading_stage[0] = '\0';
+    s_info.heap_internal_free = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    s_info.heap_spiram_free = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    xSemaphoreGive(s_state_lock);
+
+    if (cb != nullptr) {
+        cb(cb_ctx, name, ok, meta.channels, produced.rms_error, err_buf);
+    }
+}
+
 static void model_worker_task(void *arg)
 {
     (void)arg;
@@ -620,20 +753,35 @@ static void model_worker_task(void *arg)
         while (true) {
             ReqKind kind = ReqKind::None;
             char target[MODEL_STORE_NAME_MAX + 1] = "";
+            char precal_target[MODEL_STORE_NAME_MAX + 1] = "";
             int delta = 0;
+            int restore_bypass = 0;
             float slim_val = 1.0f;
             uint32_t seq = 0;
 
             xSemaphoreTake(s_state_lock, portMAX_DELAY);
             kind = s_req_kind;
-            snprintf(target, sizeof(target), "%s", s_req_name);
-            delta = s_req_delta;
-            slim_val = s_slim_target;
-            seq = s_req_seq;
-            s_req_kind = ReqKind::None;
+            if (kind != ReqKind::None) {
+                snprintf(target, sizeof(target), "%s", s_req_name);
+                delta = s_req_delta;
+                restore_bypass = s_req_restore_bypass;
+                slim_val = s_slim_target;
+                seq = s_req_seq;
+                s_req_kind = ReqKind::None;
+                s_worker_busy = true;
+            } else if (s_precal_count > 0) {
+                snprintf(precal_target, sizeof(precal_target), "%s", s_precal_queue[0]);
+                for (int i = 1; i < s_precal_count; ++i) {
+                    memcpy(s_precal_queue[i - 1], s_precal_queue[i], sizeof(s_precal_queue[0]));
+                }
+                s_precal_count--;
+                s_worker_busy = true;
+            } else {
+                s_worker_busy = false;
+            }
             xSemaphoreGive(s_state_lock);
 
-            if (kind == ReqKind::None) {
+            if (kind == ReqKind::None && precal_target[0] == '\0') {
                 break;
             }
 
@@ -654,11 +802,23 @@ static void model_worker_task(void *arg)
                 perform_step(delta);
             } else if (kind == ReqKind::SetSlim) {
                 perform_set_slim(slim_val);
+            } else if (kind == ReqKind::SuspendRemote) {
+                perform_suspend_remote();
+            } else if (kind == ReqKind::ResumeRemote) {
+                perform_load(target, false);
+                if (strcmp(target, "none") != 0 && restore_bypass != 0) {
+                    audio_task_set_bypass(1);
+                }
+            } else if (precal_target[0] != '\0') {
+                perform_precalibrate(precal_target);
             }
 
             xSemaphoreTake(s_state_lock, portMAX_DELAY);
             if (seq > s_done_seq) {
                 s_done_seq = seq;
+            }
+            if (s_req_kind == ReqKind::None && s_precal_count == 0) {
+                s_worker_busy = false;
             }
             xSemaphoreGive(s_state_lock);
         }
@@ -695,12 +855,12 @@ void model_store_init(void)
     if (s_worker_task == nullptr) {
 #if CONFIG_SPIRAM
         const uint32_t stack_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-        if (xTaskCreatePinnedToCoreWithCaps(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0,
+        if (xTaskCreatePinnedToCoreWithCaps(model_worker_task, "model_worker", 32768, nullptr, 3, &s_worker_task, 0,
                                             stack_caps) != pdPASS) {
-            xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
+            xTaskCreatePinnedToCore(model_worker_task, "model_worker", 24576, nullptr, 3, &s_worker_task, 0);
         }
 #else
-        xTaskCreatePinnedToCore(model_worker_task, "model_worker", 16384, nullptr, 3, &s_worker_task, 0);
+        xTaskCreatePinnedToCore(model_worker_task, "model_worker", 24576, nullptr, 3, &s_worker_task, 0);
 #endif
     }
 
@@ -970,4 +1130,114 @@ int model_store_load(const char *name)
     }
     print_model_summary(info);
     return 0;
+}
+
+esp_err_t model_store_suspend_for_remote(char *saved_name_out, size_t len)
+{
+    ensure_locks();
+    if (s_worker_task == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint32_t wait_seq = 0;
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_precal_count = 0;
+    s_req_kind = ReqKind::SuspendRemote;
+    s_req_seq++;
+    wait_seq = s_req_seq;
+    xSemaphoreGive(s_state_lock);
+
+    xTaskNotifyGive(s_worker_task);
+    wait_worker_seq(wait_seq, 20000);
+
+    if (saved_name_out != nullptr && len > 0) {
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        snprintf(saved_name_out, len, "%s", s_suspended_name);
+        xSemaphoreGive(s_state_lock);
+    }
+    return ESP_OK;
+}
+
+esp_err_t model_store_request_precalibrate(const char *name, model_store_precal_done_fn cb, void *cb_ctx)
+{
+    if (!valid_model_filename(name)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ensure_locks();
+    if (s_worker_task == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_precal_abort = false;
+    s_precal_cb = cb;
+    s_precal_cb_ctx = cb_ctx;
+    bool exists = false;
+    for (int i = 0; i < s_precal_count; ++i) {
+        if (strcasecmp(s_precal_queue[i], name) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && s_precal_count < kPrecalQueueCap) {
+        snprintf(s_precal_queue[s_precal_count], sizeof(s_precal_queue[0]), "%s", name);
+        s_precal_count++;
+    }
+    xSemaphoreGive(s_state_lock);
+
+    xTaskNotifyGive(s_worker_task);
+    return ESP_OK;
+}
+
+void model_store_drain_remote_precal(void)
+{
+    ensure_locks();
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_precal_count = 0;
+    s_precal_abort = true;
+    xSemaphoreGive(s_state_lock);
+
+    const TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(20000)) {
+        bool busy = false;
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        busy = s_worker_busy || (s_req_kind != ReqKind::None);
+        xSemaphoreGive(s_state_lock);
+        if (!busy) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+esp_err_t model_store_resume_from_remote(const char *target_name, int restore_bypass, bool wait_sync)
+{
+    ensure_locks();
+    if (s_worker_task == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const char *resolved = (target_name != nullptr && target_name[0] != '\0') ? target_name : "none";
+
+    uint32_t wait_seq = 0;
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_precal_count = 0;
+    s_req_kind = ReqKind::ResumeRemote;
+    snprintf(s_req_name, sizeof(s_req_name), "%s", resolved);
+    s_req_restore_bypass = restore_bypass;
+    s_req_seq++;
+    wait_seq = s_req_seq;
+    if (strcmp(resolved, "none") != 0) {
+        s_info.loading = true;
+        s_info.loading_pct = 0;
+        snprintf(s_info.loading_stage, sizeof(s_info.loading_stage), "Queued %s...", resolved);
+        s_info.has_error = false;
+        snprintf(s_info.pending_name, sizeof(s_info.pending_name), "%s", resolved);
+    }
+    xSemaphoreGive(s_state_lock);
+
+    xTaskNotifyGive(s_worker_task);
+    if (wait_sync) {
+        wait_worker_seq(wait_seq, 45000);
+    }
+    return ESP_OK;
 }

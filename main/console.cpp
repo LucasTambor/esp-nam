@@ -5,6 +5,7 @@
 #include "dsp_settings.h"
 #include "ir_store.h"
 #include "model_store.h"
+#include "remote_load.h"
 #include "sdcard.h"
 #include "sdkconfig.h"
 #include "usb_audio.h"
@@ -576,6 +577,23 @@ static int cmd_sd(int argc, char **argv)
 }
 #endif
 
+#ifdef CONFIG_ESP_NAM_REMOTE_LOAD
+static int cmd_remote(int argc, char **argv)
+{
+    if (argc == 1 || (argc == 2 && strcasecmp(argv[1], "status") == 0)) {
+        return remote_load_console_status();
+    }
+    if (argc == 2 && (strcasecmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0 || strcasecmp(argv[1], "start") == 0)) {
+        return remote_load_set_sync(true);
+    }
+    if (argc == 2 && (strcasecmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0 || strcasecmp(argv[1], "stop") == 0)) {
+        return remote_load_set_sync(false);
+    }
+    printf("remote [on|off|status]\n");
+    return 1;
+}
+#endif
+
 static int cmd_models(int argc, char **argv)
 {
     (void)argc;
@@ -805,6 +823,19 @@ void console_start(void)
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&irs));
     ESP_ERROR_CHECK(esp_console_cmd_register(&ir));
+#endif
+
+#ifdef CONFIG_ESP_NAM_REMOTE_LOAD
+    const esp_console_cmd_t remote = {
+        .command = "remote",
+        .help = "Enter or exit Web SoftAP Remote Load State (http://192.168.4.1) to upload .nam/.namb/.wav",
+        .hint = "[on|off|status]",
+        .func = cmd_remote,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&remote));
 #endif
 
     esp_console_repl_t *repl = nullptr;

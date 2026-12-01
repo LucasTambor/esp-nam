@@ -144,6 +144,8 @@ typedef struct {
     uint32_t last_ir_border;
     uint32_t last_ir_meta_border;
 
+    int last_remote_btn_state;
+    char last_settings_hdr[48];
     char last_tel_lines[11][224];
 } ui_core_t;
 

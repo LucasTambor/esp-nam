@@ -35,6 +35,8 @@ typedef struct {
     ui_uac_status_t uac;
     ui_model_info_t model;
     ui_ir_info_t ir;
+    ui_remote_status_t remote;
+    int saved_nam_idx;
     uint32_t model_gen;
     uint32_t ir_gen;
     int active_nam_idx;
@@ -177,6 +179,12 @@ static void pc_get_heap_info(void *ctx, ui_heap_info_t *out)
     out->internal_free_kb = (m->model.loaded && m->model.channels == 8) ? 96.0 : 189.6;
     out->l2mem_dma_free_kb = (m->model.loaded && m->model.channels == 8) ? 58.4 : 147.2;
     out->psram_free_mb = 27.1;
+}
+
+static void pc_get_remote_status(void *ctx, ui_remote_status_t *out)
+{
+    pc_mock_state_t *m = (pc_mock_state_t *)ctx;
+    *out = m->remote;
 }
 
 static uint32_t pc_get_model_catalog_gen(void *ctx)
@@ -331,12 +339,53 @@ static void pc_request_ir_step(void *ctx, int delta)
     pc_select_ir_index(m, next);
 }
 
+static void pc_request_remote_mode(void *ctx, bool enable)
+{
+    pc_mock_state_t *m = (pc_mock_state_t *)ctx;
+    if (enable && !m->remote.active) {
+        m->saved_nam_idx = m->active_nam_idx;
+        snprintf(m->remote.target_model, sizeof(m->remote.target_model), "%s", m->model.name);
+        snprintf(m->remote.target_ir, sizeof(m->remote.target_ir), "%s", m->ir.name);
+        pc_select_nam_index(m, -1);
+        m->dsp.bypass = 1;
+        pc_sync_derived_dsp(m);
+
+        m->remote.active = true;
+        m->remote.transitioning = false;
+        m->remote.open_auth = true;
+        m->remote.sd_mounted = true;
+        m->remote.sd_free_mb = 14820.4;
+        m->remote.sta_count = 1;
+        m->remote.uploaded_count = 2;
+        snprintf(m->remote.ssid, sizeof(m->remote.ssid), "ESP-NAM");
+        snprintf(m->remote.ip_addr, sizeof(m->remote.ip_addr), "192.168.4.1");
+        m->remote.log_count = 5;
+        snprintf(m->remote.logs[0], sizeof(m->remote.logs[0]),
+                 "[00:01] DSP paused (dry audio); L2MEM DMA 216 KB free");
+        snprintf(m->remote.logs[1], sizeof(m->remote.logs[1]),
+                 "[00:02] SoftAP \"ESP-NAM\" ch 6 ready - open http://192.168.4.1");
+        snprintf(m->remote.logs[2], sizeof(m->remote.logs[2]),
+                 "[00:11] Client 94:b8:6d:12:34:56 connected (1 active)");
+        snprintf(m->remote.logs[3], sizeof(m->remote.logs[3]),
+                 "[00:16] Saved Friedman BE-100 Brown Eye.nam (264 KB) [active]");
+        snprintf(m->remote.logs[4], sizeof(m->remote.logs[4]),
+                 "[00:18] Cached Friedman BE-100 Brown Eye.nam (8ch .p4cache, rms 0.00016)");
+        snprintf(m->remote.target_model, sizeof(m->remote.target_model), "Friedman BE-100 Brown Eye.nam");
+    } else if (!enable && m->remote.active) {
+        m->remote.active = false;
+        m->remote.transitioning = false;
+        m->dsp.bypass = 0;
+        pc_select_nam_index(m, 4); /* Friedman BE-100 Brown Eye.nam */
+    }
+}
+
 static const ui_backend_t kPcBackend = {
     .ctx = &s_mock,
     .caps = {
         .has_codec = true,
         .has_usb_audio = true,
         .has_sdcard = true,
+        .has_remote_load = true,
         .has_noise_gate = true,
         .has_cab_ir = true,
         .has_tone_eq = true,
@@ -352,6 +401,7 @@ static const ui_backend_t kPcBackend = {
     .get_ir_info = pc_get_ir_info,
     .get_sd_status = pc_get_sd_status,
     .get_heap_info = pc_get_heap_info,
+    .get_remote_status = pc_get_remote_status,
     .get_model_catalog_gen = pc_get_model_catalog_gen,
     .get_model_files = pc_get_model_files,
     .get_ir_catalog_gen = pc_get_ir_catalog_gen,
@@ -371,6 +421,7 @@ static const ui_backend_t kPcBackend = {
     .request_model_slim = pc_request_model_slim,
     .request_ir_load = pc_request_ir_load,
     .request_ir_step = pc_request_ir_step,
+    .request_remote_mode = pc_request_remote_mode,
 };
 
 static void pc_service_timer_cb(esp_gsp_handle_t ui, void *user_ctx)

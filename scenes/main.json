@@ -33,6 +33,10 @@
     "ir_meta_border": {
       "default": "#262F3F",
       "dynamic": true
+    },
+    "remote_load_border": {
+      "default": "#2EA8FF",
+      "dynamic": true
     }
   },
   "objects": [
@@ -1298,14 +1302,61 @@
     {
       "type": "label",
       "parent_name": "settings_card",
-      "x": 52,
+      "name": "settings_hdr_lbl",
+      "bind": "settings_hdr_txt",
+      "x": 50,
       "y": 20,
-      "w": 380,
+      "w": 284,
       "h": 46,
       "text": "ESP-NAM Engine & Telemetry",
-      "font_size": 18,
+      "font_size": 17,
       "fg_color": "#F2F6FA",
-      "text_align": "left"
+      "text_align": "left",
+      "overflow": "ellipsis"
+    },
+    {
+      "type": "container",
+      "parent_name": "settings_card",
+      "name": "remote_load_wrap",
+      "bind": "remote_load_vis",
+      "bind_target": "visible",
+      "x": 340,
+      "y": 23,
+      "w": 122,
+      "h": 40
+    },
+    {
+      "type": "button",
+      "parent_name": "remote_load_wrap",
+      "name": "remote_load_btn",
+      "bind": "remote_load_bg",
+      "bind_target": "color",
+      "x": 0,
+      "y": 0,
+      "w": 122,
+      "h": 40,
+      "bg_color": "#1B2432",
+      "pressed_color": "#233852",
+      "border_color": {
+        "theme": "remote_load_border"
+      },
+      "border_width": 1,
+      "radius": 10,
+      "callback": "remote_load_click"
+    },
+    {
+      "type": "label",
+      "parent_name": "remote_load_btn",
+      "name": "remote_load_lbl",
+      "bind": "remote_load_txt",
+      "x": 3,
+      "y": 0,
+      "w": 116,
+      "h": 40,
+      "text": "Web Load",
+      "font_size": 14,
+      "fg_color": "#D8E2F0",
+      "text_align": "center"
     },
     {
       "type": "button",
@@ -1313,9 +1364,9 @@
       "name": "usb_ch_btn",
       "bind": "usb_ch_vis",
       "bind_target": "visible",
-      "x": 462,
+      "x": 468,
       "y": 23,
-      "w": 126,
+      "w": 122,
       "h": 40,
       "bg_color": "#1B2432",
       "pressed_color": "#233852",
@@ -1331,7 +1382,7 @@
       "bind": "usb_ch_txt",
       "x": 4,
       "y": 0,
-      "w": 118,
+      "w": 114,
       "h": 40,
       "text": "USB In: Ch 1",
       "font_size": 14,

@@ -18,6 +18,7 @@ typedef struct {
     bool has_codec;
     bool has_usb_audio;
     bool has_sdcard;
+    bool has_remote_load;
     bool has_noise_gate;
     bool has_cab_ir;
     bool has_tone_eq;
@@ -124,11 +125,39 @@ typedef struct {
     bool probing;
 } ui_sd_status_t;
 
+#define UI_REMOTE_LOG_LINES 5
+#define UI_REMOTE_LOG_LEN   112
+
 typedef struct {
     double internal_free_kb;
     double l2mem_dma_free_kb;
     double psram_free_mb;
 } ui_heap_info_t;
+
+typedef struct {
+    bool active;
+    bool transitioning;
+    bool open_auth;
+    bool uploading;
+    bool calibrating;
+    bool sd_mounted;
+    int sta_count;
+    int uploaded_count;
+    int upload_pct;
+    int cal_pct;
+    int log_count;
+    uint32_t upload_rx_kb;
+    uint32_t upload_total_kb;
+    double sd_free_mb;
+    char ssid[33];
+    char password[65];
+    char ip_addr[20];
+    char target_model[UI_BACKEND_NAME_MAX + 1];
+    char target_ir[UI_BACKEND_NAME_MAX + 1];
+    char upload_name[UI_BACKEND_NAME_MAX + 1];
+    char cal_stage[80];
+    char logs[UI_REMOTE_LOG_LINES][UI_REMOTE_LOG_LEN];
+} ui_remote_status_t;
 
 typedef char ui_file_row_t[UI_BACKEND_NAME_MAX + 1];
 
@@ -149,6 +178,7 @@ typedef struct {
     void (*get_ir_info)(void *ctx, ui_ir_info_t *out);
     void (*get_sd_status)(void *ctx, ui_sd_status_t *out);
     void (*get_heap_info)(void *ctx, ui_heap_info_t *out);
+    void (*get_remote_status)(void *ctx, ui_remote_status_t *out);
 
     /* Catalog generation & non-blocking cached file copy (>=0 count, -1 SD absent, -2 scanning). */
     uint32_t (*get_model_catalog_gen)(void *ctx);
@@ -172,6 +202,7 @@ typedef struct {
     void (*request_model_slim)(void *ctx, float slim_value);
     void (*request_ir_load)(void *ctx, const char *name);
     void (*request_ir_step)(void *ctx, int delta);
+    void (*request_remote_mode)(void *ctx, bool enable);
 } ui_backend_t;
 
 #ifdef __cplusplus

@@ -6,6 +6,7 @@
 #include "ir_store.h"
 #include "model_store.h"
 #include "nvs_flash.h"
+#include "remote_load.h"
 #include "sdcard.h"
 #include "sdkconfig.h"
 #include "usb_audio.h"
@@ -121,6 +122,9 @@ extern "C" void app_main(void)
     model_store_init();
 #ifdef CONFIG_ESP_NAM_CAB_IR
     ir_store_init();
+#endif
+#ifdef CONFIG_ESP_NAM_REMOTE_LOAD
+    remote_load_init();
 #endif
 
     if (dev != nullptr) {

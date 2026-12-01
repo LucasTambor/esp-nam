@@ -1262,8 +1262,12 @@ esp_err_t nam_riscv_create_a2(const float *weights, size_t weight_count, int cha
     }
     *out_model = nullptr;
 
-    FloatA2Weights fw;
-    if (!unpack_a2_weights(weights, weight_count, channels, &fw, err_buf, err_len)) {
+    std::unique_ptr<FloatA2Weights> fw(new (std::nothrow) FloatA2Weights());
+    if (!fw) {
+        write_err(err_buf, err_len, "Out of memory unpacking A2 weights");
+        return ESP_ERR_NO_MEM;
+    }
+    if (!unpack_a2_weights(weights, weight_count, channels, fw.get(), err_buf, err_len)) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1278,7 +1282,7 @@ esp_err_t nam_riscv_create_a2(const float *weights, size_t weight_count, int cha
         const size_t header_bytes = align_up(sizeof(nam_riscv_model), kL2CacheLineBytes);
         uint8_t *tensor_base = reinterpret_cast<uint8_t *>(m.get()) + header_bytes;
         const size_t tensor_cap = m->param_arena_bytes - header_bytes;
-        if (!m->init(fw, expected_sample_rate, cblob, tensor_base, tensor_cap)) {
+        if (!m->init(*fw, expected_sample_rate, cblob, tensor_base, tensor_cap)) {
             return nullptr;
         }
         return m;
@@ -1302,7 +1306,7 @@ esp_err_t nam_riscv_create_a2(const float *weights, size_t weight_count, int cha
 
     std::vector<float> val_sig;
     std::vector<float> val_ref;
-    calibrate_a2(fw, crc, &cal, &val_sig, &val_ref, yield_fn, progress_fn);
+    calibrate_a2(*fw, crc, &cal, &val_sig, &val_ref, yield_fn, progress_fn);
 
     if (progress_fn != nullptr) {
         progress_fn(80, "Verifying PIE Xesppie accuracy");
@@ -1368,6 +1372,36 @@ esp_err_t nam_riscv_inspect_file(const char *path, float slim_value, nam_riscv_m
     }
     return nam_riscv_detail::parse_nam_json_buffer(reinterpret_cast<const char *>(raw.data), raw.size, slim_value,
                                                    false, nullptr, out_meta, err_buf, err_len);
+}
+
+esp_err_t nam_riscv_inspect_buffer(const void *data, size_t size, bool is_namb, float slim_value,
+                                   nam_riscv_meta_t *out_meta, char *err_buf, size_t err_len)
+{
+    if (err_buf != nullptr && err_len > 0) {
+        err_buf[0] = '\0';
+    }
+    if (data == nullptr || size == 0 || out_meta == nullptr) {
+        write_err(err_buf, err_len, "Invalid buffer arguments");
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::memset(out_meta, 0, sizeof(*out_meta));
+
+    if (is_namb) {
+        return nam_riscv_detail::parse_namb_buffer(static_cast<const uint8_t *>(data), size, false, nullptr, out_meta,
+                                                   err_buf, err_len);
+    }
+
+    const char *cbuf = static_cast<const char *>(data);
+    size_t trim = size;
+    while (trim > 0 && (cbuf[trim - 1] == ' ' || cbuf[trim - 1] == '\t' || cbuf[trim - 1] == '\r' ||
+                        cbuf[trim - 1] == '\n' || cbuf[trim - 1] == '\0')) {
+        --trim;
+    }
+    if (trim == 0 || cbuf[trim - 1] != '}') {
+        write_err(err_buf, err_len, "Truncated or invalid .nam JSON object");
+        return ESP_FAIL;
+    }
+    return nam_riscv_detail::parse_nam_json_buffer(cbuf, trim, slim_value, false, nullptr, out_meta, err_buf, err_len);
 }
 
 esp_err_t nam_riscv_load_file(const char *path, float slim_value, const nam_riscv_cal_blob_t *cached_cal,

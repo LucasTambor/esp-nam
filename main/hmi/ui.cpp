@@ -15,6 +15,7 @@
 #include "hmi/ui_core.h"
 #include "ir_store.h"
 #include "model_store.h"
+#include "remote_load.h"
 #include "sdcard.h"
 #include "sdkconfig.h"
 #include "usb_audio.h"
@@ -213,6 +214,42 @@ static void be_get_heap_info(void *ctx, ui_heap_info_t *out)
     out->psram_free_mb = static_cast<double>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) / (1024.0 * 1024.0);
 }
 
+static void be_get_remote_status(void *ctx, ui_remote_status_t *out)
+{
+    (void)ctx;
+    if (out == nullptr) {
+        return;
+    }
+    static_assert(UI_REMOTE_LOG_LINES == REMOTE_LOAD_LOG_LINES, "Log line count mismatch");
+    static_assert(UI_REMOTE_LOG_LEN == REMOTE_LOAD_LOG_LEN, "Log line length mismatch");
+    remote_load_status_t rs = {};
+    remote_load_get_status(&rs);
+    out->active = rs.active;
+    out->transitioning = rs.transitioning;
+    out->open_auth = rs.open_auth;
+    out->uploading = rs.uploading;
+    out->calibrating = rs.calibrating;
+    out->sd_mounted = rs.sd_mounted;
+    out->sta_count = rs.sta_count;
+    out->uploaded_count = rs.uploaded_count;
+    out->upload_pct = rs.upload_pct;
+    out->cal_pct = rs.cal_pct;
+    out->log_count = rs.log_count;
+    out->upload_rx_kb = rs.upload_rx_kb;
+    out->upload_total_kb = rs.upload_total_kb;
+    out->sd_free_mb = rs.sd_free_mb;
+    snprintf(out->ssid, sizeof(out->ssid), "%s", rs.ssid);
+    snprintf(out->password, sizeof(out->password), "%s", rs.password);
+    snprintf(out->ip_addr, sizeof(out->ip_addr), "%s", rs.ip_addr);
+    snprintf(out->target_model, sizeof(out->target_model), "%s", rs.target_model);
+    snprintf(out->target_ir, sizeof(out->target_ir), "%s", rs.target_ir);
+    snprintf(out->upload_name, sizeof(out->upload_name), "%s", rs.upload_name);
+    snprintf(out->cal_stage, sizeof(out->cal_stage), "%s", rs.cal_stage);
+    for (int i = 0; i < rs.log_count && i < UI_REMOTE_LOG_LINES; ++i) {
+        memcpy(out->logs[i], rs.logs[i], sizeof(out->logs[0]));
+    }
+}
+
 static uint32_t be_get_model_catalog_gen(void *ctx)
 {
     (void)ctx;
@@ -340,6 +377,12 @@ static void be_request_ir_step(void *ctx, int delta)
     (void)ir_store_request_step(delta);
 }
 
+static void be_request_remote_mode(void *ctx, bool enable)
+{
+    (void)ctx;
+    (void)remote_load_request(enable);
+}
+
 static const ui_backend_t kEsp32Backend = {
     .ctx = nullptr,
     .caps = {
@@ -357,6 +400,11 @@ static const ui_backend_t kEsp32Backend = {
         .has_sdcard = true,
 #else
         .has_sdcard = false,
+#endif
+#ifdef CONFIG_ESP_NAM_REMOTE_LOAD
+        .has_remote_load = true,
+#else
+        .has_remote_load = false,
 #endif
 #ifdef CONFIG_ESP_NAM_NOISE_GATE
         .has_noise_gate = true,
@@ -389,6 +437,7 @@ static const ui_backend_t kEsp32Backend = {
     .get_ir_info = be_get_ir_info,
     .get_sd_status = be_get_sd_status,
     .get_heap_info = be_get_heap_info,
+    .get_remote_status = be_get_remote_status,
     .get_model_catalog_gen = be_get_model_catalog_gen,
     .get_model_files = be_get_model_files,
     .get_ir_catalog_gen = be_get_ir_catalog_gen,
@@ -408,6 +457,7 @@ static const ui_backend_t kEsp32Backend = {
     .request_model_slim = be_request_model_slim,
     .request_ir_load = be_request_ir_load,
     .request_ir_step = be_request_ir_step,
+    .request_remote_mode = be_request_remote_mode,
 };
 
 static void ui_prepare_cb(esp_gsp_handle_t gsp, void *user_ctx)
