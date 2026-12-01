@@ -11,10 +11,46 @@ Audio runs full-duplex at **48 kHz** in **64-frame blocks** (`1.333 ms` period) 
 - **Zero-dependency RISC-V PIE (`Xesppie`) NAM engine (`components/nam_riscv`).** Both 8-channel `A2-Full` (`12,146` weights, `1.01 ms` / `402k` cycles) and 3-channel `A2-Lite` (`1,871` weights, `0.37 ms` / `149k` cycles, `57 KiB` `L2MEM`) WaveNet models execute via 128-bit RISC-V PIE (`Xesppie`) SIMD assembly in internal `L2MEM` SRAM + `IRAM` across all `SOC_CPU_HAS_PIE` SoCs, with `< 2e-4` (`8ch`) and `6.7e-5` (`3ch`) RMS error vs IEEE `float32` and **zero** external git submodules (`-865.6 KiB` smaller flash image).
 - **Dual primary audio interfaces with live dynamic routing.** Equal first-class support for low-latency analog I2S audio (`ES8388` codec) and class-compliant digital USB Host audio (`UAC 1.0` and `UAC 2.0`). Route Input and Output independently (`I2S->I2S`, `USB->USB`, `USB->I2S`, `I2S->USB`) from the touchscreen or serial console, with automatic fallback to USB when the analog codec is absent.
 - **Direct `.nam` and `.namb` loading from microSD.** Copy standard WaveNet A2 `.nam` JSON captures (v0.5–v0.7, including Tone3000 `SlimmableContainer` files) or binary `.namb` files onto a FAT32 microSD card. Built-in zero-AST streaming JSON and binary loaders calibrate per-layer scales on device and persist `608`-byte `.p4cache` (`8ch`) and `.lite.p4cache` (`3ch`) files so cached loads complete in `~0.30–0.43 s`.
+- **On-demand Web SoftAP Remote Model & IR Loader (`components/web_loader`, `main/remote_load`).** Serves an embedded responsive drag-and-drop web uploader (`http://192.168.4.1`) over the companion `ESP32-C6` SoftAP (`esp_wifi_remote` + `esp_hosted` on `SDMMC Slot 1`). Entering `Load State` from the Gear screen or console pauses NAM DSP to output click-free dry audio, frees `157.6 KiB` `L2MEM` for network buffers, stages uploads in `32 MB` Hex PSRAM (`<= 4 MiB`), validates headers in RAM, commits atomically to `/sdcard`, pre-calibrates `.p4cache` sidecars in the background, and leaves zero CPU, `L2MEM`, or RF rail impact during Play Mode.
 - **Zero-latency `1,024`-tap `.wav` Cabinet IR convolution.** Standalone RIFF/WAVE decoder loads `16/24/32-bit PCM` and `32-bit float` cabinet IRs (`21.3 ms` at `48 kHz`), automatically resamples non-`48 kHz` files (`44.1 / 88.2 / 96 kHz`) via `esp_ae_rate_cvt` with group-delay stripping, and normalizes guitar passband loudness (`120..3200 Hz`) to `0 dB`.
 - **Complete studio signal chain.** Pre-amp envelope **Noise Gate** + **Input Gain** -> **NAM-RISCV PIE Amp** -> **Cabinet IR** -> **3-Band `esp_ae_eq` Tone Stack** (`Bass` `100 Hz`, `Middle` `800 Hz`, `Treble` `3.2 kHz`) -> `-18 dBFS` loudness normalization + **Output Trim**, with automatic debounced NVS persistence.
 - **`1024x600` `ESP-NAM` Touchscreen HMI & USB Serial/JTAG CLI.** Six blue-halo rotary arc knobs with cap/halo drag and double-tap reset, 24-segment `IN`/`OUT` peak meters, outer `IN`/`OUT` route toggles with live `FPS` / dual-core CPU load and latency pills, circular-scrolling model/IR selector bars with touch-scrollable `/sdcard` browsers, instant `PIE 8ch FULL` / `PIE 3ch LITE` and `IR ON` / `IR MUTED` A/B toggles, and a live silicon telemetry modal.
 - **Modular compile-time architecture (`main/Kconfig.projbuild`).** Every peripheral interface (`UI`, `Console`, `ES8388 Codec`, `M144 Ctrl`, `USB Audio`, `SD Card`) and DSP stage (`Noise Gate`, `Cabinet IR` + max taps, `3-Band EQ`) can be enabled or disabled via Kconfig for headless guitar pedals, USB-only audio rigs, or resource-constrained boards.
+
+---
+
+## Contents
+
+- [Supported SoCs and Silicon Requirements](#supported-socs-and-silicon-requirements)
+  - [Target SoC: ESP32-P4](#target-soc-esp32-p4)
+  - [Silicon Hardware Requirements](#silicon-hardware-requirements)
+- [Modular Hardware Profiles](#modular-hardware-profiles)
+  - [1. Desktop Touchscreen Rig (Default Reference)](#1-desktop-touchscreen-rig-default-reference)
+  - [2. Headless Guitar Pedal / Stompbox](#2-headless-guitar-pedal--stompbox)
+  - [3. USB-Only Audio Rig (Zero Analog Wiring)](#3-usb-only-audio-rig-zero-analog-wiring)
+  - [4. Headless USB-Only Minimalist Unit](#4-headless-usb-only-minimalist-unit)
+  - [5. DSP Resource Scaling](#5-dsp-resource-scaling)
+- [Audio Connectivity and Interfacing](#audio-connectivity-and-interfacing)
+  - [Option A: Analog Audio via I2S (M144 / ES8388)](#option-a-analog-audio-via-i2s-m5stack-module-audio-m144--es8388)
+  - [Option B: Digital Audio via USB Host (UAC 1.0 / UAC 2.0)](#option-b-digital-audio-via-usb-host-uac-10--uac-20)
+  - [Audio Routing Matrix and Fallback Logic](#audio-routing-matrix-and-fallback-logic)
+- [Display, Storage and System Wiring](#display-storage-and-system-wiring)
+  - [1. 7-Inch 1024x600 MIPI-DSI Touchscreen Connections](#1-7-inch-1024x600-mipi-dsi-touchscreen-connections)
+  - [2. MicroSD Card Storage Preparation](#2-microsd-card-storage-preparation)
+  - [3. Serial Console and Flashing](#3-serial-console-and-flashing)
+- [Using ESP-NAM](#using-esp-nam)
+  - [Touchscreen Interface (1024x600)](#touchscreen-interface-1024x600)
+  - [Supported Captures and Cabinet IRs](#supported-captures-and-cabinet-irs)
+  - [Serial Console (nam>)](#serial-console-nam)
+  - [Remote Web Model & IR Loading (SoftAP)](#remote-web-model--ir-loading-softap)
+- [Building, Previewing, and Flashing](#building-previewing-and-flashing)
+  - [Requirements](#requirements)
+  - [Build, Flash, and Monitor](#build-flash-and-monitor)
+  - [ESP-GSP PC Simulator Preview (pc/)](#esp-gsp-pc-simulator-preview-pc)
+  - [Compile-Time Feature Configuration (idf.py menuconfig)](#compile-time-feature-configuration-idfpy-menuconfig)
+- [Repository Layout](#repository-layout)
+- [Hardware Invariants and Sharp Edges](#hardware-invariants-and-sharp-edges)
+- [License and Third-Party Notices](#license-and-third-party-notices)
 
 ---
 
@@ -357,7 +393,28 @@ Connect over USB Serial/JTAG (`115200` / native USB CDC via `idf.py -p /dev/ttyA
 | `bypass` | `[<0\|1>]` | `1` = dry CPU digital passthrough; `0` = active DSP chain. |
 | `hw_bypass` | `[<0\|1>]` | `1` = `ES8388` internal post-PGA analog mixer loopback; `0` = normal DSP path. |
 | `sd` | — | Mount `/sdcard` and print capacity, free space, and root files. |
+| `remote` | `[on\|off\|status]` | Enter or exit Web SoftAP Remote Load State (`http://192.168.4.1`), or print live client/upload status. |
 | `stats` | `[reset]` | Print cycle counts, `process_ms`, `ir_ms`, missed blocks, latency, CPU load, and peak dBFS. |
+
+---
+
+### Remote Web Model & IR Loading (SoftAP)
+
+ESP-NAM provides a zero-installation, browser-based remote loader over Wi-Fi SoftAP hosted by the onboard companion ESP32-C6 (`SDMMC Slot 1`).
+
+- **Triggering Load State**:
+  - **Touchscreen**: Tap the **Gear** button in the header, then tap **`Web Load`**. The Gear screen switches to the *ESP-NAM Remote Web Loader* console displaying Step 1/Step 2 connection instructions and a live 5-line event log.
+  - **Serial Console**: Run `remote on` at the `nam>` prompt.
+- **Connection**:
+  - Connect your phone, tablet, or laptop Wi-Fi to network **`ESP-NAM`** (channel 6, open by default or WPA2 password configured via `CONFIG_ESP_NAM_WIFI_PASS`).
+  - Open **`http://192.168.4.1`** in any browser (iOS Safari, Android Chrome, desktop browsers, or `curl`). SoftAP DHCP omits default router options so mobile phones retain 4G/5G cellular data.
+- **Uploading & Managing Files**:
+  - Drag and drop `.nam` WaveNet models, `.namb` binary captures, or `.wav` Cabinet IR files (up to `4,096 KiB` per file staged in Hex PSRAM).
+  - Check **Set uploaded model / IR active on resume** to automatically queue and activate the new upload when exiting Load State.
+  - In the background, idle `model_worker` automatically pre-computes `.p4cache` and `.lite.p4cache` calibration blobs so models load in `~300 ms` when selected.
+- **Exiting & Resuming Audio**:
+  - Tap **`Stop Web Load`** in the Gear screen, close the Gear modal (`X` / backdrop), click **Exit & Resume Audio** in the browser UI, or run `remote off`.
+  - SoftAP stops immediately, restoring full dual-core `3.27 ms` DSP playback with zero residual radio, `L2MEM`, or CPU overhead.
 
 ---
 
@@ -401,6 +458,7 @@ Under **`ESP-NAM Configuration`** (`main/Kconfig.projbuild`), features can be to
 | `CONFIG_ESP_NAM_M144_CTRL` | `y` | `ESP_NAM_CODEC` | `M144` `STM32G030` (`0x33`) jack controller. Disable when using standalone `ES8388` boards without the M144 MCU. |
 | `CONFIG_ESP_NAM_USB_AUDIO` | `y` | `SOC_USB_OTG_SUPPORTED` | `OTG_HS` `UAC 1.0` and `UAC 2.0` host streaming. Disable to save 6 USB tasks (`30 KiB` PSRAM) and `8 KiB` `L2MEM` rings. |
 | `CONFIG_ESP_NAM_SDCARD` | `y` | `esp32p4` | 4-bit `SDMMC` Slot 0 mounting and cataloging at `/sdcard`. |
+| `CONFIG_ESP_NAM_REMOTE_LOAD` | `y` | `esp32p4` | On-demand Web SoftAP Remote Model & IR Loader (`http://192.168.4.1`) over companion `ESP32-C6`. Disable to omit `components/web_loader`, `main/remote_load.cpp`, and SoftAP dependencies. |
 | `CONFIG_ESP_NAM_NOISE_GATE` | `y` | Any | Input envelope noise gate ahead of the NAM stage. |
 | `CONFIG_ESP_NAM_CAB_IR` | `y` | Any | `.wav` Cabinet IR convolver. Disable to save `~8.5 KiB` `L2MEM` and the background `ir_worker` task. |
 | `CONFIG_ESP_NAM_CAB_IR_MAX_TAPS` | `1024` | `ESP_NAM_CAB_IR` | Maximum Cabinet IR FIR tap count (`128..2048`, `1024` = `21.33 ms` at `48 kHz`). Lower to `256` or `512` to save CPU cycles. |
@@ -418,6 +476,7 @@ main/
   audio_task.{h,cpp}    Dual-core real-time DSP pipeline (Core 0 prio 19 + Core 1 prio 22), Gate, EQ, Trim
   model_store.{h,cpp}   Async .nam/.namb loader, NAM-RISCV PIE dispatch, .p4cache persistence
   ir_store.{h,cpp}      Async .wav Cabinet IR scanner/loader, esp_ae_rate_cvt resampler, NVS nam/ir
+  remote_load.{h,cpp}   On-demand Load State coordinator, lazy SoftAP (192.168.4.1), PSRAM-to-SD commits
   dsp_settings.{h,c}    Debounced (400 ms) NVS persistence for Gain, Gate, EQ, IR enable, Routes
   sdcard.{h,c}          Mutex-guarded 4-bit SDMMC Slot 0 mount/unmount recovery + sd_worker
   usb_audio.{h,c}       USB Host OTG_HS + UAC 1.0 / UAC 2.0 FreeRTOS worker tasks (Core 0, PSRAM stacks)
@@ -445,6 +504,7 @@ components/
   es8388_audio/         Board-agnostic ES8388 + full-duplex I2S driver, 5 mA pad damping, sleeve cancellation
   audio_module/         M5Stack Module Audio STM32G030F6P6 (0x33) mic bias and jack control
   uac_audio/            Taskless OTG_HS UAC 1.0 & UAC 2.0 (FS/HS, 48 kHz, 16/24/32-bit) engine, SPSC rings
+  web_loader/           Callback-driven esp_http_server + embedded drag-and-drop HTML/JS SPA uploader
 ARCHITECTURE.md         Signal chain, dual-core pipeline, PIE kernels, memory map, and benchmarks
 JOURNAL.md              Chronological engineering log of hardware and firmware root-cause fixes
 ```
